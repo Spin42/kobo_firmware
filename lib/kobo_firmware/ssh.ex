@@ -832,53 +832,29 @@ defmodule KoboFirmware.SSH do
     Map.delete(state, :stream_temp_remote)
   end
 
-  # HTTP download — runs in the caller's process, not the GenServer
+  # HTTP download — runs in the caller's process using curl
   defp http_download(url, local_path, total_bytes, on_progress) do
-    Application.ensure_all_started(:inets)
+    curl = System.find_executable("curl") || System.find_executable("wget")
 
-    url_charlist = String.to_charlist(url)
-
-    case :httpc.request(
-           :get,
-           {url_charlist, []},
-           [{:timeout, 600_000}, {:connect_timeout, 10_000}],
-           [{:sync, false}, {:stream, :self}]
-         ) do
-      {:ok, request_id} ->
-        fd = File.open!(local_path, [:write, :raw])
-        result = http_receive_loop(request_id, fd, 0, total_bytes, on_progress)
-        File.close(fd)
-        result
-
-      {:error, reason} ->
-        {:error, "HTTP request failed: #{inspect(reason)}"}
+    unless curl do
+      raise "Neither curl nor wget found in PATH"
     end
-  end
 
-  defp http_receive_loop(request_id, fd, bytes_so_far, total_bytes, on_progress) do
-    receive do
-      {:http, {^request_id, :stream_start, _headers}} ->
-        http_receive_loop(request_id, fd, bytes_so_far, total_bytes, on_progress)
+    if on_progress && total_bytes > 0 do
+      on_progress.(0, total_bytes)
+    end
 
-      {:http, {^request_id, :stream, data}} ->
-        IO.binwrite(fd, data)
-        new_bytes = bytes_so_far + byte_size(data)
-
+    case System.cmd("curl", ["-sSL", "-o", local_path, url], stderr_to_stdout: true) do
+      {_, 0} ->
         if on_progress && total_bytes > 0 do
-          on_progress.(min(new_bytes, total_bytes), total_bytes)
+          actual = File.stat!(local_path).size
+          on_progress.(actual, total_bytes)
         end
 
-        http_receive_loop(request_id, fd, new_bytes, total_bytes, on_progress)
-
-      {:http, {^request_id, :stream_end, _headers}} ->
         :ok
 
-      {:http, {^request_id, {:error, reason}}} ->
-        {:error, "HTTP stream error: #{inspect(reason)}"}
-    after
-      600_000 ->
-        :httpc.cancel_request(request_id)
-        {:error, "HTTP download timed out"}
+      {output, code} ->
+        {:error, "curl failed (exit #{code}): #{output}"}
     end
   end
 
