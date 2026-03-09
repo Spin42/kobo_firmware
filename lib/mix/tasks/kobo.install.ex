@@ -158,14 +158,17 @@ defmodule Mix.Tasks.Kobo.Install do
     timestamp = Calendar.strftime(DateTime.utc_now(), "%Y%m%d_%H%M%S")
     backup_file = Path.join(backup_dir, "#{partition_name}_#{timestamp}.img")
 
-    Mix.shell().info("  Reading #{root_partition} in 1 MB chunks...")
+    Mix.shell().info(
+      "  Dumping #{root_partition} to onboard storage, then downloading via HTTP..."
+    )
+
     Mix.shell().info("  Saving to: #{backup_file}")
 
     progress = fn bytes_so_far, total_bytes ->
       pct = div(bytes_so_far * 100, max(total_bytes, 1))
 
       IO.write(
-        "\r  Progress: #{format_size(bytes_so_far)} / #{format_size(total_bytes)} (#{pct}%)"
+        "\r  Downloading: #{format_size(bytes_so_far)} / #{format_size(total_bytes)} (#{pct}%)"
       )
     end
 

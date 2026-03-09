@@ -162,15 +162,19 @@ defmodule KoboFirmware.SSH do
   @doc """
   Streams a block device (or large file) from the Kobo to a local file.
 
-  Reads the device in 1 MB chunks using `dd` with `skip=`/`count=1`,
-  base64-encoding each chunk separately. This avoids saturating the PTY
-  buffer or running out of memory on either side.
+  Uses a three-step approach for speed:
+
+    1. `dd` the device to a temp file on onboard storage (fast local I/O)
+    2. Serve it via `busybox httpd` on the Kobo
+    3. Download via HTTP to the host (full network speed, no base64 overhead)
+
+  Cleans up the temp file and httpd process when done (or on error).
 
   ## Options
 
     * `:timeout` - total timeout in ms (default 1_800_000 = 30 min)
-    * `:chunk_timeout` - per-chunk timeout in ms (default 60_000)
-    * `:on_progress` - `fun(bytes_so_far, total_bytes) -> :ok` called after each chunk
+    * `:dd_timeout` - timeout for the `dd` step in ms (default 600_000)
+    * `:on_progress` - `fun(bytes_so_far, total_bytes) -> :ok` called during HTTP download
   """
   @spec stream_download(pid(), String.t(), String.t(), keyword()) :: :ok | {:error, term()}
   def stream_download(session, remote_path, local_path, opts \\ []) do
@@ -694,107 +698,179 @@ defmodule KoboFirmware.SSH do
   defp do_stream_download(state, remote_path, local_path, opts) do
     File.mkdir_p!(Path.dirname(local_path))
 
-    chunk_timeout = Keyword.get(opts, :chunk_timeout, 60_000)
+    dd_timeout = Keyword.get(opts, :dd_timeout, 600_000)
     on_progress = Keyword.get(opts, :on_progress)
 
-    # Step 1: Get the total size of the device/file
-    size_marker = make_marker()
-    s_start = "===START_#{size_marker}==="
-    s_end = "===END_#{size_marker}_"
+    # We use a three-step approach to work around the Kobo's broken scp/sftp:
+    #   1. dd the device/file to a temp file on onboard storage (fast local I/O)
+    #   2. Serve it via busybox httpd
+    #   3. Download via HTTP from the host (fast network I/O)
 
-    send_raw(
-      state,
-      "echo '#{s_start}'; blockdev --getsize64 '#{remote_path}' 2>/dev/null || stat -c %s '#{remote_path}' 2>/dev/null || echo UNKNOWN; echo '#{s_end}'$?'==='\n"
-    )
+    temp_name = "backup_#{make_marker()}.img"
+    temp_remote = "/mnt/onboard/.nerves/#{temp_name}"
+    http_port = 8888
 
-    case collect_marked_output(state, s_start, s_end, chunk_timeout) do
-      {:ok, output, 0, state} ->
-        case Integer.parse(String.trim(output)) do
-          {total_bytes, _} ->
-            do_chunked_download(
-              state,
-              remote_path,
-              local_path,
-              total_bytes,
-              chunk_timeout,
-              on_progress
-            )
+    try do
+      # Step 1: dd to onboard storage
+      dd_cmd = "dd if='#{remote_path}' of='#{temp_remote}' bs=1M"
 
-          :error ->
-            {:error, "Cannot determine size: #{output}", state}
-        end
+      marker = make_marker()
+      start_marker = "===START_#{marker}==="
+      end_marker = "===END_#{marker}_"
 
-      {:ok, _, _, state} ->
-        {:error, "Cannot determine device size", state}
+      send_raw(
+        state,
+        "echo '#{start_marker}'; #{dd_cmd} 2>&1; echo '#{end_marker}'$?'==='\n"
+      )
 
-      {:error, reason, state} ->
-        {:error, reason, state}
+      case collect_marked_output(state, start_marker, end_marker, dd_timeout) do
+        {:ok, _output, 0, state} ->
+          # Get the file size for progress reporting
+          sz_marker = make_marker()
+          sz_start = "===START_#{sz_marker}==="
+          sz_end = "===END_#{sz_marker}_"
+
+          send_raw(
+            state,
+            "echo '#{sz_start}'; stat -c %s '#{temp_remote}'; echo '#{sz_end}'$?'==='\n"
+          )
+
+          {total_bytes, state} =
+            case collect_marked_output(state, sz_start, sz_end, 10_000) do
+              {:ok, output, 0, state} ->
+                case Integer.parse(String.trim(output)) do
+                  {size, _} -> {size, state}
+                  :error -> {0, state}
+                end
+
+              {_, _, _, state} ->
+                {0, state}
+            end
+
+          # Step 2: Start busybox httpd serving the .nerves directory
+          httpd_marker = make_marker()
+          h_start = "===START_#{httpd_marker}==="
+          h_end = "===END_#{httpd_marker}_"
+
+          send_raw(
+            state,
+            "echo '#{h_start}'; busybox httpd -p #{http_port} -h /mnt/onboard/.nerves 2>&1; echo '#{h_end}'$?'==='\n"
+          )
+
+          case collect_marked_output(state, h_start, h_end, 10_000) do
+            {:ok, _output, 0, state} ->
+              # Step 3: Download via HTTP using :httpc
+              result =
+                http_download(
+                  state.host,
+                  http_port,
+                  temp_name,
+                  local_path,
+                  total_bytes,
+                  on_progress
+                )
+
+              # Kill httpd and clean up temp file
+              cleanup_marker = make_marker()
+              c_start = "===START_#{cleanup_marker}==="
+              c_end = "===END_#{cleanup_marker}_"
+
+              send_raw(
+                state,
+                "echo '#{c_start}'; kill $(pidof httpd) 2>/dev/null; rm -f '#{temp_remote}'; echo '#{c_end}'$?'==='\n"
+              )
+
+              state =
+                case collect_marked_output(state, c_start, c_end, 10_000) do
+                  {:ok, _, _, state} -> state
+                  {:error, _, state} -> state
+                end
+
+              case result do
+                :ok -> {:ok, state}
+                {:error, reason} -> {:error, reason, state}
+              end
+
+            {:ok, output, code, state} ->
+              {:error, "httpd failed to start (exit #{code}): #{output}", state}
+
+            {:error, reason, state} ->
+              {:error, reason, state}
+          end
+
+        {:ok, output, code, state} ->
+          {:error, "dd failed (exit #{code}): #{String.slice(output, 0, 200)}", state}
+
+        {:error, reason, state} ->
+          {:error, reason, state}
+      end
+    rescue
+      e ->
+        # Best-effort cleanup on exception
+        cleanup_marker = make_marker()
+        c_start = "===START_#{cleanup_marker}==="
+        c_end = "===END_#{cleanup_marker}_"
+
+        send_raw(
+          state,
+          "echo '#{c_start}'; kill $(pidof httpd) 2>/dev/null; rm -f '#{temp_remote}'; echo '#{c_end}'$?'==='\n"
+        )
+
+        state =
+          case collect_marked_output(state, c_start, c_end, 5_000) do
+            {:ok, _, _, state} -> state
+            {:error, _, state} -> state
+          end
+
+        {:error, Exception.message(e), state}
     end
   end
 
-  defp do_chunked_download(
-         state,
-         remote_path,
-         local_path,
-         total_bytes,
-         chunk_timeout,
-         on_progress
-       ) do
-    chunk_size = 1_048_576
-    total_chunks = div(total_bytes + chunk_size - 1, chunk_size)
+  defp http_download(host, port, filename, local_path, total_bytes, on_progress) do
+    :inets.start()
 
-    # Truncate/create the output file
-    File.write!(local_path, "")
-    fd = File.open!(local_path, [:append, :raw])
+    url = ~c"http://#{host}:#{port}/#{filename}"
 
-    result =
-      Enum.reduce_while(0..(total_chunks - 1), {:ok, state}, fn chunk_idx, {:ok, acc_state} ->
-        marker = make_marker()
-        start_marker = "===START_#{marker}==="
-        end_marker = "===END_#{marker}_"
+    # Use :httpc in streaming mode so we can report progress as data arrives
+    case :httpc.request(:get, {url, []}, [{:timeout, 600_000}, {:connect_timeout, 10_000}], [
+           {:sync, false},
+           {:stream, :self}
+         ]) do
+      {:ok, request_id} ->
+        fd = File.open!(local_path, [:write, :raw])
+        result = http_receive_loop(request_id, fd, 0, total_bytes, on_progress)
+        File.close(fd)
+        result
 
-        send_raw(
-          acc_state,
-          "echo '#{start_marker}'; dd if='#{remote_path}' bs=#{chunk_size} skip=#{chunk_idx} count=1 2>/dev/null | base64; echo '#{end_marker}'$?'==='\n"
-        )
+      {:error, reason} ->
+        {:error, "HTTP request failed: #{inspect(reason)}"}
+    end
+  end
 
-        case collect_marked_output(acc_state, start_marker, end_marker, chunk_timeout) do
-          {:ok, b64_output, 0, new_state} ->
-            clean_b64 = String.replace(b64_output, ~r/\s+/, "")
+  defp http_receive_loop(request_id, fd, bytes_so_far, total_bytes, on_progress) do
+    receive do
+      {:http, {^request_id, :stream_start, _headers}} ->
+        http_receive_loop(request_id, fd, bytes_so_far, total_bytes, on_progress)
 
-            case Base.decode64(clean_b64) do
-              {:ok, data} ->
-                IO.binwrite(fd, data)
-                bytes_so_far = min((chunk_idx + 1) * chunk_size, total_bytes)
+      {:http, {^request_id, :stream, data}} ->
+        IO.binwrite(fd, data)
+        new_bytes = bytes_so_far + byte_size(data)
 
-                if on_progress, do: on_progress.(bytes_so_far, total_bytes)
-
-                {:cont, {:ok, new_state}}
-
-              :error ->
-                {:halt, {:error, "Failed to decode base64 at chunk #{chunk_idx}", new_state}}
-            end
-
-          {:ok, output, code, new_state} ->
-            {:halt,
-             {:error,
-              "dd failed at chunk #{chunk_idx} (exit #{code}): #{String.slice(output, 0, 200)}",
-              new_state}}
-
-          {:error, reason, new_state} ->
-            {:halt, {:error, reason, new_state}}
+        if on_progress && total_bytes > 0 do
+          on_progress.(min(new_bytes, total_bytes), total_bytes)
         end
-      end)
 
-    File.close(fd)
+        http_receive_loop(request_id, fd, new_bytes, total_bytes, on_progress)
 
-    case result do
-      {:ok, final_state} ->
-        {:ok, final_state}
+      {:http, {^request_id, :stream_end, _headers}} ->
+        :ok
 
-      {:error, reason, final_state} ->
-        File.rm(local_path)
-        {:error, reason, final_state}
+      {:http, {^request_id, {:error, reason}}} ->
+        {:error, "HTTP stream error: #{inspect(reason)}"}
+    after
+      600_000 ->
+        :httpc.cancel_request(request_id)
+        {:error, "HTTP download timed out"}
     end
   end
 
