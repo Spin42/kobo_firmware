@@ -557,12 +557,12 @@ defmodule KoboFirmware.SSH do
       state = drain_until_prompt(state, @default_timeout)
 
       # Stream base64 data in chunks
+      # Each chunk gets a trailing newline so busybox base64 -d can parse it
       state =
         File.stream!(local_path, @upload_chunk_bytes)
         |> Enum.reduce(state, fn chunk, acc_state ->
           b64 = Base.encode64(chunk)
-          # Use printf to avoid echo interpretation issues, append to temp file
-          send_raw(acc_state, "printf '%s' '#{b64}' >> '#{temp_remote}'\n")
+          send_raw(acc_state, "printf '%s\\n' '#{b64}' >> '#{temp_remote}'\n")
           drain_until_prompt(acc_state, @default_timeout)
         end)
 
