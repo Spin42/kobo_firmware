@@ -60,8 +60,8 @@ try_boot() {
     [ -f "$img" ] || return 1
 
     log "insmod"
-    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/squashfs/squashfs.ko" 2>/dev/null || :
-    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/f2fs/f2fs.ko" 2>/dev/null || :
+    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/squashfs/squashfs.ko"
+    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/f2fs/f2fs.ko"
 
     log "losetup"
     losetup -Pf "$img" || return 1
