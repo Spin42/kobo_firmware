@@ -771,7 +771,7 @@ defmodule KoboFirmware.SSH do
 
         send_raw(
           state,
-          "echo '#{k_start}'; kill $(pidof httpd) 2>/dev/null; sleep 0.5; echo '#{k_end}'$?'==='\n"
+          "echo '#{k_start}'; killall httpd 2>/dev/null; sleep 1; echo '#{k_end}'$?'==='\n"
         )
 
         state =
@@ -784,9 +784,10 @@ defmodule KoboFirmware.SSH do
         h_start = "===START_#{httpd_marker}==="
         h_end = "===END_#{httpd_marker}_"
 
+        # Start httpd as daemon (no -f), then wait for it to be ready
         send_raw(
           state,
-          "echo '#{h_start}'; busybox httpd -p #{@http_port} -h /mnt/onboard/.nerves 2>&1; echo '#{h_end}'$?'==='\n"
+          "echo '#{h_start}'; busybox httpd -p #{@http_port} -h /mnt/onboard/.nerves 2>&1 && sleep 1; echo '#{h_end}'$?'==='\n"
         )
 
         case collect_marked_output(state, h_start, h_end, 10_000) do
