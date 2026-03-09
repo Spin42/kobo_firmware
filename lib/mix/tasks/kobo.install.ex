@@ -47,6 +47,7 @@ defmodule Mix.Tasks.Kobo.Install do
 
   @onboard_mount "/mnt/onboard"
   @nerves_dir ".nerves"
+  @boot_images ["tap-to-boot.raw.gz", "booting-nerves.raw.gz"]
 
   @impl Mix.Task
   def run(args) do
@@ -113,12 +114,17 @@ defmodule Mix.Tasks.Kobo.Install do
           end
         end
 
-        # Step 5: Upload firmware image
+        # Step 5: Upload boot screen images
+        step("Uploading boot screen images") do
+          upload_boot_images(session)
+        end
+
+        # Step 6: Upload firmware image
         step("Uploading firmware image (#{format_size(image_size)})") do
           upload_firmware_image(session, image_name)
         end
 
-        # Step 6: Install init-nerves
+        # Step 7: Install init-nerves
         step("Installing init-nerves as /bin/init") do
           install_init_nerves(session, device, image_name)
         end
@@ -212,6 +218,34 @@ defmodule Mix.Tasks.Kobo.Install do
 
       Mix.shell().info("  Uploading #{name}.ko")
       SSH.upload!(session, local_path, remote_path)
+    end
+  end
+
+  defp upload_boot_images(session) do
+    @boot_images
+    |> Enum.each(fn image_name ->
+      local_path = find_priv_file(image_name)
+      remote_path = "#{@onboard_mount}/#{@nerves_dir}/#{image_name}"
+
+      Mix.shell().info("  Uploading #{image_name}")
+      SSH.upload!(session, local_path, remote_path)
+    end)
+  end
+
+  defp find_priv_file(filename) do
+    app_path = Application.app_dir(:kobo_firmware, "priv/#{filename}")
+
+    if File.exists?(app_path) do
+      app_path
+    else
+      # Fallback for development: resolve relative to this source file
+      fallback = Path.expand("../../../../priv/#{filename}", __DIR__)
+
+      unless File.exists?(fallback) do
+        Mix.raise("Boot image not found: #{filename}\nSearched: #{app_path}, #{fallback}")
+      end
+
+      fallback
     end
   end
 

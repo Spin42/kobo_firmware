@@ -6,6 +6,7 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export PATH
 
 BB=/bin/busybox
+PICKEL=/usr/local/Kobo/pickel
 
 SERIAL=/dev/ttyS0
 ROOT_DEV=@@ROOT_DEV@@
@@ -17,11 +18,20 @@ NEWROOT=/mnt/newroot
 MERGED=/mnt/merged
 IMAGE_PATH=@@IMAGE_PATH@@
 MODULES_DIR=@@MODULES_DIR@@
+NERVES_DIR=.nerves
 
 NERVES_ATTEMPTED=0
 
 log() {
     echo "kobo-init: $*"
+}
+
+show_image() {
+    # Show a gzipped raw image via pickel.
+    # Usage: show_image /mnt/onboard/.nerves/image.raw.gz
+    img_file="$1"
+    [ -f "$img_file" ] || return 1
+    zcat "$img_file" | "$PICKEL" showpic >/dev/null 2>&1
 }
 
 cleanup() {
@@ -31,8 +41,27 @@ cleanup() {
     umount -l "$ONBOARD_MNT" >/dev/null 2>&1 || umount "$ONBOARD_MNT" >/dev/null 2>&1 || :
 }
 
+early_setup() {
+    mkdir -p /proc /sys /dev /tmp /mnt /dev/input "$ONBOARD_MNT" "$NEWROOT" "$MERGED" >/dev/null 2>&1 || return 1
+    mount -t proc proc /proc 2>/dev/null || :
+    mount -t sysfs sysfs /sys 2>/dev/null || :
+    mount -t devtmpfs devtmpfs /dev 2>/dev/null || :
+    mount -o remount,noatime,nodiratime "$ROOT_DEV" / 2>/dev/null || :
+    mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null || :
+
+    [ -b "$ONBOARD_DEV" ] || return 1
+    mount -t vfat -o rw,noatime,nodiratime,shortname=mixed,utf8 "$ONBOARD_DEV" "$ONBOARD_MNT" >/dev/null 2>&1 || return 1
+
+    # Initialize the display
+    "$PICKEL" init >/dev/null 2>&1 || :
+}
+
 push_detected() {
     log "checking for touchscreen tap on $PUSH_DEV (max 10s)"
+
+    # Show the tap-to-boot image
+    show_image "$ONBOARD_MNT/$NERVES_DIR/tap-to-boot.raw.gz"
+
     i=0
     while [ ! -e "$PUSH_DEV" ] && [ $i -lt 50 ]; do
         "$BB" sleep 0.2 2>/dev/null || sleep 0.2
@@ -47,15 +76,8 @@ push_detected() {
 try_boot() {
     [ -w /tmp ] || return 1
 
-    mkdir -p /proc /sys /dev /tmp /mnt /dev/input "$ONBOARD_MNT" "$NEWROOT" "$MERGED" >/dev/null 2>&1 || return 1
-    mount -t proc proc /proc 2>/dev/null || :
-    mount -t sysfs sysfs /sys 2>/dev/null || :
-    mount -t devtmpfs devtmpfs /dev 2>/dev/null || :
-    mount -o remount,noatime,nodiratime "$ROOT_DEV" / 2>/dev/null || :
-    mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null || :
-
-    [ -b "$ONBOARD_DEV" ] || return 1
-    mount -t vfat -o rw,noatime,nodiratime,shortname=mixed,utf8 "$ONBOARD_DEV" "$ONBOARD_MNT" >/dev/null 2>&1 || return 1
+    # Show the booting image
+    show_image "$ONBOARD_MNT/$NERVES_DIR/booting-nerves.raw.gz"
 
     log "image"
     img="$ONBOARD_MNT/$IMAGE_PATH"
@@ -119,11 +141,18 @@ main() {
     trap 'if [ "$NERVES_ATTEMPTED" -eq 1 ]; then cleanup; fi; exec "$BB" init "$@"' 0
 
     log "starting"
-    if push_detected; then
-        log "push detected"
-        NERVES_ATTEMPTED=1
-        try_boot || { log "alternative boot failed"; cleanup; }
+
+    # Mount filesystems and initialize display early so we can show images
+    if early_setup; then
+        if push_detected; then
+            log "tap detected"
+            NERVES_ATTEMPTED=1
+            try_boot || { log "alternative boot failed"; cleanup; }
+        fi
+    else
+        log "early setup failed, falling back to stock init"
     fi
+
     exec "$BB" init "$@"
 }
 
