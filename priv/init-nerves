@@ -22,10 +22,8 @@ ONBOARD_DEV=@@ONBOARD_DEV@@
 PUSH_DEV=@@PUSH_DEV@@
 ONBOARD_MNT=/mnt/onboard
 NEWROOT=/mnt/newroot
-MERGED=/mnt/merged
 IMAGE_PATH=@@IMAGE_PATH@@
 MODULES_DIR=@@MODULES_DIR@@
-NERVES_DIR=.nerves
 
 NERVES_ATTEMPTED=0
 
@@ -35,7 +33,6 @@ log() {
 
 cleanup() {
     losetup -d /dev/loop0 2>/dev/null
-    umount -l "$MERGED" >/dev/null 2>&1 || umount "$MERGED" >/dev/null 2>&1 || :
     umount -l "$NEWROOT" >/dev/null 2>&1 || umount "$NEWROOT" >/dev/null 2>&1 || :
     umount -l "$ONBOARD_MNT" >/dev/null 2>&1 || umount "$ONBOARD_MNT" >/dev/null 2>&1 || :
 }
@@ -56,14 +53,11 @@ tap_detected() {
 }
 
 try_nerves_boot() {
-    [ -w /tmp ] || return 1
-
     mkdir -p /proc /sys /dev /tmp /mnt /dev/input \
-             "$ONBOARD_MNT" "$NEWROOT" "$MERGED" >/dev/null 2>&1
+             "$ONBOARD_MNT" "$NEWROOT" >/dev/null 2>&1
     mount -t proc proc /proc 2>/dev/null || :
     mount -t sysfs sysfs /sys 2>/dev/null || :
     mount -t devtmpfs devtmpfs /dev 2>/dev/null || :
-    mount -o remount,noatime,nodiratime "$ROOT_DEV" / 2>/dev/null || :
     mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null || :
 
     [ -b "$ONBOARD_DEV" ] || return 1
@@ -83,15 +77,9 @@ try_nerves_boot() {
     log "mounting squashfs rootfs"
     mount -o ro /dev/loop0p1 "$NEWROOT" || return 1
 
-    # tmpfs overlay for writable root
-    log "copying rootfs to tmpfs"
-    mkdir -p "$MERGED"
-    mount -t tmpfs tmpfs "$MERGED" || return 1
-    cp -a "$NEWROOT/." "$MERGED/" || return 1
-
-    # pivot_root into the new rootfs
-    mkdir -p "$MERGED/.oldroot" "$MERGED/proc" "$MERGED/sys" "$MERGED/dev"
-    cd "$MERGED" 2>/dev/null || return 1
+    # pivot_root into the squashfs rootfs
+    mkdir -p "$NEWROOT/.oldroot" "$NEWROOT/dev" "$NEWROOT/tmp"
+    cd "$NEWROOT" 2>/dev/null || return 1
     log "pivot_root"
     pivot_root . .oldroot >/dev/null 2>&1 || return 1
     cd / 2>/dev/null || :

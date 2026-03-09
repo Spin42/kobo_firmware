@@ -69,9 +69,11 @@ defmodule KoboFirmware.Manifest do
       entries: [
         # E-ink display
         %{remote: "/usr/bin/mdpd", overlay: "usr/bin/mdpd", type: :file},
+        %{remote: "/usr/lib/libmdpd.so", overlay: "usr/lib/libmdpd.so", type: :file},
         %{remote: "/sbin/nvram_daemon", overlay: "sbin/nvram_daemon", type: :file},
         %{remote: "/lib/libnvram.so", overlay: "lib/libnvram.so", type: :file},
         %{remote: "/lib/libnvram_custom.so", overlay: "lib/libnvram_custom.so", type: :file},
+        %{remote: "/lib/libfile_op.so", overlay: "lib/libfile_op.so", type: :file},
         # WiFi
         %{remote: "/lib/firmware", overlay: "lib/firmware", type: :directory},
         %{remote: "/usr/bin/wmt_loader", overlay: "usr/bin/wmt_loader", type: :file},
