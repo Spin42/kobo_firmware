@@ -39,8 +39,12 @@ defmodule KoboFirmware.SSH do
     "ConnectTimeout=10"
   ]
 
-  # 48 KiB raw => 64 KiB base64. Fits comfortably in a single line/pipe buffer.
-  @upload_chunk_bytes 49_152
+  # 2 KiB raw => ~2.7 KiB base64. Must fit within the PTY line buffer
+  # (~4096 bytes on Linux) including the printf shell command wrapper.
+  @upload_chunk_bytes 2_048
+
+  # Port for the ephemeral HTTP server used by stream_upload
+  @upload_http_port 8889
 
   defstruct [:port, :host, buffer: ""]
 
@@ -207,6 +211,83 @@ defmodule KoboFirmware.SSH do
     case stream_download(session, remote_path, local_path, opts) do
       :ok -> :ok
       {:error, reason} -> raise "Stream download failed: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Uploads a large local file to the Kobo via HTTP.
+
+  Starts an ephemeral HTTP server on the host, tells the Kobo to `wget`
+  the file, then shuts down the server. Much faster than base64 encoding
+  over the PTY for large files.
+
+  ## Options
+
+    * `:timeout` - total timeout in ms (default 1_800_000 = 30 min)
+    * `:on_progress` - `fun(bytes_so_far, total_bytes) -> :ok` called periodically
+  """
+  @spec stream_upload(pid(), String.t(), String.t(), keyword()) :: :ok | {:error, term()}
+  def stream_upload(session, local_path, remote_path, opts \\ []) do
+    timeout = Keyword.get(opts, :timeout, 1_800_000)
+    on_progress = Keyword.get(opts, :on_progress)
+
+    unless File.exists?(local_path) do
+      raise "Local file not found: #{local_path}"
+    end
+
+    file_size = File.stat!(local_path).size
+
+    if on_progress, do: on_progress.(0, file_size)
+
+    # Ensure remote directory exists
+    remote_dir = path_dirname(remote_path)
+    run!(session, "mkdir -p '#{remote_dir}'")
+
+    # Determine the host IP as seen from the Kobo
+    {:ok, host_ip} = resolve_host_ip(session)
+
+    # Start the HTTP server on the host
+    {:ok, server} = start_file_server(local_path, @upload_http_port)
+
+    try do
+      url = "http://#{host_ip}:#{@upload_http_port}/firmware"
+
+      # Tell the Kobo to wget the file
+      case run(session, "wget -q -O '#{remote_path}' '#{url}'", timeout: timeout) do
+        {:ok, _output} ->
+          if on_progress, do: on_progress.(file_size, file_size)
+
+          # Verify size
+          case run(session, "stat -c %s '#{remote_path}'") do
+            {:ok, size_str} ->
+              remote_size = size_str |> String.trim() |> String.to_integer()
+
+              if remote_size == file_size do
+                :ok
+              else
+                {:error, "Size mismatch: local=#{file_size} remote=#{remote_size}"}
+              end
+
+            {:error, reason} ->
+              {:error, "Could not verify upload: #{inspect(reason)}"}
+          end
+
+        {:error, {output, code}} ->
+          {:error, "wget failed (exit #{code}): #{output}"}
+      end
+    after
+      stop_file_server(server)
+    end
+  end
+
+  @doc """
+  Uploads a large file to the Kobo via HTTP. Raises on failure.
+  """
+  @spec stream_upload!(pid(), String.t(), String.t(), keyword()) :: :ok
+  def stream_upload!(session, local_path, remote_path, opts \\ []) do
+    case stream_upload(session, local_path, remote_path, opts) do
+      :ok -> :ok
+      {:error, reason} -> raise "Stream upload failed: #{inspect(reason)}"
     end
   end
 
@@ -877,6 +958,113 @@ defmodule KoboFirmware.SSH do
     case String.split(path, "/") |> Enum.drop(-1) |> Enum.join("/") do
       "" -> "/"
       dir -> dir
+    end
+  end
+
+  # -- Private: HTTP file server for stream_upload --
+
+  # Determine the host machine's IP address as seen from the Kobo.
+  # Asks the Kobo for the SSH client IP from its environment.
+  defp resolve_host_ip(session) do
+    case run(session, "echo $SSH_CLIENT") do
+      {:ok, output} ->
+        case String.split(String.trim(output)) do
+          [ip | _] -> {:ok, ip}
+          _ -> {:error, "Could not parse SSH_CLIENT: #{output}"}
+        end
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  # Start a minimal TCP server that serves a single file over HTTP.
+  # Returns {:ok, %{listener: listen_socket, task: acceptor_task}}.
+  defp start_file_server(local_path, port) do
+    file_size = File.stat!(local_path).size
+
+    {:ok, listen} =
+      :gen_tcp.listen(port, [
+        :binary,
+        active: false,
+        reuseaddr: true,
+        packet: :http_bin,
+        backlog: 5
+      ])
+
+    task =
+      Task.async(fn ->
+        serve_file_loop(listen, local_path, file_size)
+      end)
+
+    {:ok, %{listener: listen, task: task}}
+  end
+
+  defp stop_file_server(%{listener: listen, task: task}) do
+    :gen_tcp.close(listen)
+    Task.shutdown(task, 5_000)
+    :ok
+  end
+
+  defp serve_file_loop(listen, local_path, file_size) do
+    case :gen_tcp.accept(listen, 5_000) do
+      {:ok, sock} ->
+        serve_one_request(sock, local_path, file_size)
+        :gen_tcp.close(sock)
+        # Keep serving in case wget retries
+        serve_file_loop(listen, local_path, file_size)
+
+      {:error, :timeout} ->
+        # Check if listen socket is still open
+        serve_file_loop(listen, local_path, file_size)
+
+      {:error, :closed} ->
+        :ok
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  defp serve_one_request(sock, local_path, file_size) do
+    # Read and discard the HTTP request
+    drain_http_request(sock)
+
+    # Switch to raw mode for sending the response body
+    :inet.setopts(sock, packet: :raw)
+
+    header =
+      "HTTP/1.0 200 OK\r\n" <>
+        "Content-Type: application/octet-stream\r\n" <>
+        "Content-Length: #{file_size}\r\n" <>
+        "Connection: close\r\n" <>
+        "\r\n"
+
+    :gen_tcp.send(sock, header)
+
+    # Stream the file in 64KB chunks
+    File.stream!(local_path, 65_536)
+    |> Enum.each(fn chunk ->
+      :gen_tcp.send(sock, chunk)
+    end)
+  end
+
+  defp drain_http_request(sock) do
+    case :gen_tcp.recv(sock, 0, 5_000) do
+      {:ok, :http_eoh} ->
+        :ok
+
+      {:ok, {:http_request, _method, _uri, _version}} ->
+        drain_http_request(sock)
+
+      {:ok, {:http_header, _, _field, _, _value}} ->
+        drain_http_request(sock)
+
+      {:ok, {:http_error, _}} ->
+        drain_http_request(sock)
+
+      {:error, _} ->
+        :ok
     end
   end
 end
