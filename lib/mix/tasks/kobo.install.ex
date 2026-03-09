@@ -125,7 +125,7 @@ defmodule Mix.Tasks.Kobo.Install do
         end
 
         # Step 7: Install init-nerves
-        step("Installing init-nerves as /bin/init") do
+        step("Installing init-nerves as #{device.init_path}") do
           install_init_nerves(session, device, image_name)
         end
       after
@@ -296,14 +296,17 @@ defmodule Mix.Tasks.Kobo.Install do
     remote_path = "#{@onboard_mount}/#{@nerves_dir}/#{image_name}"
     local_size = File.stat!(image_name).size
 
-    Mix.shell().info("  Uploading #{image_name} -> #{remote_path}")
+    Mix.shell().info("  Uploading #{image_name} -> #{remote_path} via HTTP")
 
-    SSH.upload!(session, image_name, remote_path, timeout: 600_000)
+    SSH.stream_upload!(session, image_name, remote_path, timeout: 1_800_000)
 
     Mix.shell().info("  Upload complete (#{format_size(local_size)})")
   end
 
   defp install_init_nerves(session, device, image_name) do
+    init_path = device.init_path
+    init_backup = "#{init_path}.stock"
+
     # Read the init-nerves template from priv/ and substitute placeholders
     template_path = Application.app_dir(:kobo_firmware, "priv/init-nerves")
 
@@ -341,27 +344,27 @@ defmodule Mix.Tasks.Kobo.Install do
 
     try do
       # Back up stock init if not already backed up
-      case SSH.run(session, "test -f /bin/init.stock && echo exists || echo missing") do
+      case SSH.run(session, "test -f '#{init_backup}' && echo exists || echo missing") do
         {:ok, "missing"} ->
-          Mix.shell().info("  Backing up /bin/init -> /bin/init.stock")
-          SSH.run!(session, "cp /bin/init /bin/init.stock")
+          Mix.shell().info("  Backing up #{init_path} -> #{init_backup}")
+          SSH.run!(session, "cp '#{init_path}' '#{init_backup}'")
 
         {:ok, "exists"} ->
-          Mix.shell().info("  /bin/init.stock already exists, skipping backup")
+          Mix.shell().info("  #{init_backup} already exists, skipping backup")
 
         _ ->
           :ok
       end
 
       # Upload and install
-      Mix.shell().info("  Uploading init-nerves -> /bin/init")
-      SSH.upload!(session, tmp_path, "/bin/init")
-      SSH.run!(session, "chmod 755 /bin/init")
+      Mix.shell().info("  Uploading init-nerves -> #{init_path}")
+      SSH.upload!(session, tmp_path, init_path)
+      SSH.run!(session, "chmod 755 '#{init_path}'")
     after
       File.rm(tmp_path)
     end
 
-    Mix.shell().info("  init-nerves installed as /bin/init")
+    Mix.shell().info("  init-nerves installed as #{init_path}")
   end
 
   # -- Helpers --
