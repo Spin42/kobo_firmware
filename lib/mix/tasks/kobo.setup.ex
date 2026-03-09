@@ -11,7 +11,7 @@ defmodule Mix.Tasks.Kobo.Setup do
 
   This task:
 
-  1. Connects to the Kobo over SSH
+  1. Connects to the Kobo over SSH (interactive pty session)
   2. Extracts firmware blobs and binaries into the project's `rootfs_overlay`
   3. Builds the Nerves firmware with `mix firmware` and `mix firmware.image`
 
@@ -70,15 +70,22 @@ defmodule Mix.Tasks.Kobo.Setup do
     Mix.shell().info([:cyan, "Device: ", :reset, "#{device.name} (#{device.codename})"])
 
     unless skip_blobs? do
-      # Step 1: Test SSH connectivity
+      # Step 1: Connect and test SSH
       step("Connecting to Kobo at #{host}") do
-        SSH.test_connection!(host, ssh_opts)
+        {:ok, session} = SSH.connect(host, ssh_opts)
+        SSH.test_connection!(session)
+        session
       end
-
-      # Step 2: Extract firmware blobs into rootfs_overlay
-      step("Extracting firmware blobs into #{overlay_dir}") do
-        extract_blobs(host, overlay_dir, device, ssh_opts)
-      end
+      |> then(fn session ->
+        try do
+          # Step 2: Extract firmware blobs into rootfs_overlay
+          step("Extracting firmware blobs into #{overlay_dir}") do
+            extract_blobs(session, overlay_dir, device)
+          end
+        after
+          SSH.close(session)
+        end
+      end)
     end
 
     # Step 3: Build firmware
@@ -103,7 +110,7 @@ defmodule Mix.Tasks.Kobo.Setup do
 
   # -- Step implementations --
 
-  defp extract_blobs(host, overlay_dir, device, ssh_opts) do
+  defp extract_blobs(session, overlay_dir, device) do
     overlay_dir = Path.expand(overlay_dir)
 
     for entry <- device.entries do
@@ -112,24 +119,24 @@ defmodule Mix.Tasks.Kobo.Setup do
       case entry.type do
         :file ->
           Mix.shell().info("  Copying #{entry.remote}")
-          SSH.download!(host, entry.remote, local_dest, ssh_opts)
+          SSH.download!(session, entry.remote, local_dest)
           File.chmod!(local_dest, 0o755)
 
         :directory ->
           Mix.shell().info("  Copying directory #{entry.remote}")
-          SSH.download_recursive!(host, entry.remote, local_dest, ssh_opts)
+          SSH.download_recursive!(session, entry.remote, local_dest)
 
         :glob ->
           Mix.shell().info("  Copying glob #{entry.remote}")
-          copy_glob(host, entry.remote, local_dest, ssh_opts)
+          copy_glob(session, entry.remote, local_dest)
       end
     end
 
     Mix.shell().info("  Blobs extracted to #{overlay_dir}")
   end
 
-  defp copy_glob(host, pattern, local_dest, ssh_opts) do
-    case SSH.run(host, "ls -1 #{pattern} 2>/dev/null", ssh_opts) do
+  defp copy_glob(session, pattern, local_dest) do
+    case SSH.run(session, "ls -1 #{pattern} 2>/dev/null") do
       {:ok, ""} ->
         Mix.shell().info("    No matches for #{pattern}")
 
@@ -142,12 +149,12 @@ defmodule Mix.Tasks.Kobo.Setup do
           filename = Path.basename(remote_file)
           dest = Path.join(local_dest, filename)
 
-          case SSH.run(host, "test -d #{remote_file} && echo dir || echo file", ssh_opts) do
+          case SSH.run(session, "test -d #{remote_file} && echo dir || echo file") do
             {:ok, "dir"} ->
-              SSH.download_recursive!(host, remote_file, dest, ssh_opts)
+              SSH.download_recursive!(session, remote_file, dest)
 
             _ ->
-              SSH.download!(host, remote_file, dest, ssh_opts)
+              SSH.download!(session, remote_file, dest)
           end
         end)
 

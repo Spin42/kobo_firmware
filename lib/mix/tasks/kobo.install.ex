@@ -86,39 +86,46 @@ defmodule Mix.Tasks.Kobo.Install do
 
     image_size = File.stat!(image_name).size
 
-    # Step 1: Test SSH connectivity
+    # Step 1: Connect
     step("Connecting to Kobo at #{host}") do
-      SSH.test_connection!(host, ssh_opts)
+      {:ok, session} = SSH.connect(host, ssh_opts)
+      SSH.test_connection!(session)
+      session
     end
+    |> then(fn session ->
+      try do
+        # Step 2: Backup OS partition to host
+        unless skip_backup? do
+          step("Backing up OS partition #{device.root_partition} to #{backup_dir}/") do
+            backup_partition(session, device, backup_dir)
+          end
+        end
 
-    # Step 2: Backup OS partition to host
-    unless skip_backup? do
-      step("Backing up OS partition #{device.root_partition} to #{backup_dir}/") do
-        backup_partition(host, device, backup_dir, ssh_opts)
+        # Step 3: Mount onboard storage and prepare directory structure
+        step("Preparing onboard storage") do
+          prepare_onboard(session, device)
+        end
+
+        # Step 4: Upload kernel modules
+        unless skip_modules? do
+          step("Uploading kernel modules") do
+            upload_kernel_modules(session, device)
+          end
+        end
+
+        # Step 5: Upload firmware image
+        step("Uploading firmware image (#{format_size(image_size)})") do
+          upload_firmware_image(session, image_name)
+        end
+
+        # Step 6: Install init-nerves
+        step("Installing init-nerves as /bin/init") do
+          install_init_nerves(session, device, image_name)
+        end
+      after
+        SSH.close(session)
       end
-    end
-
-    # Step 3: Mount onboard storage and prepare directory structure
-    step("Preparing onboard storage") do
-      prepare_onboard(host, device, ssh_opts)
-    end
-
-    # Step 4: Upload kernel modules
-    unless skip_modules? do
-      step("Uploading kernel modules") do
-        upload_kernel_modules(host, device, ssh_opts)
-      end
-    end
-
-    # Step 5: Upload firmware image
-    step("Uploading firmware image (#{format_size(image_size)})") do
-      upload_firmware_image(host, image_name, ssh_opts)
-    end
-
-    # Step 6: Install init-nerves
-    step("Installing init-nerves as /bin/init") do
-      install_init_nerves(host, device, image_name, ssh_opts)
-    end
+    end)
 
     Mix.shell().info([
       "\n",
@@ -126,8 +133,8 @@ defmodule Mix.Tasks.Kobo.Install do
       "Installation complete!",
       :reset,
       "\n\n",
-      "The Kobo will boot into Nerves on next restart if the power button\n",
-      "is pressed within 10 seconds of boot.\n\n",
+      "The Kobo will boot into Nerves on next restart if the screen is\n",
+      "tapped within 10 seconds of boot.\n\n",
       "Subsequent firmware updates can be deployed with: mix upload\n\n",
       "To reboot now, run:\n",
       "  ssh root@#{host} reboot\n"
@@ -136,7 +143,7 @@ defmodule Mix.Tasks.Kobo.Install do
 
   # -- Step implementations --
 
-  defp backup_partition(host, device, backup_dir, ssh_opts) do
+  defp backup_partition(session, device, backup_dir) do
     root_partition = device.root_partition
 
     File.mkdir_p!(backup_dir)
@@ -146,45 +153,21 @@ defmodule Mix.Tasks.Kobo.Install do
     backup_file = Path.join(backup_dir, "#{partition_name}_#{timestamp}.img")
 
     # Get partition size for progress info
-    partition_size =
-      case SSH.run(host, "blockdev --getsize64 #{root_partition}", ssh_opts) do
-        {:ok, size_str} ->
-          case Integer.parse(String.trim(size_str)) do
-            {size, _} -> size
-            :error -> nil
-          end
+    case SSH.run(session, "blockdev --getsize64 #{root_partition}") do
+      {:ok, size_str} ->
+        case Integer.parse(String.trim(size_str)) do
+          {size, _} -> Mix.shell().info("  Partition size: #{format_size(size)}")
+          :error -> :ok
+        end
 
-        _ ->
-          nil
-      end
-
-    if partition_size do
-      Mix.shell().info("  Partition size: #{format_size(partition_size)}")
+      _ ->
+        :ok
     end
 
-    Mix.shell().info("  Reading #{root_partition} via dd over SSH...")
+    Mix.shell().info("  Reading #{root_partition} via dd | base64...")
     Mix.shell().info("  Saving to: #{backup_file}")
 
-    # Use ssh + dd to stream the partition image directly to the host.
-    # This avoids needing free space on the Kobo itself.
-    {ssh_bin, ssh_args} = SSH.ssh_command_prefix(ssh_opts)
-
-    dd_command = "dd if=#{root_partition} bs=4M"
-    full_args = ssh_args ++ ["root@#{host}", dd_command]
-
-    port =
-      Port.open(
-        {:spawn_executable, System.find_executable(ssh_bin)},
-        [:binary, :exit_status, :stderr_to_stdout, args: full_args]
-      )
-
-    file = File.open!(backup_file, [:write, :raw])
-
-    try do
-      stream_to_file(port, file)
-    after
-      File.close(file)
-    end
+    SSH.stream_download!(session, root_partition, backup_file)
 
     actual_size = File.stat!(backup_file).size
 
@@ -196,32 +179,14 @@ defmodule Mix.Tasks.Kobo.Install do
     Mix.shell().info("  Backup saved: #{backup_file} (#{format_size(actual_size)})")
   end
 
-  defp stream_to_file(port, file) do
-    receive do
-      {^port, {:data, data}} ->
-        IO.binwrite(file, data)
-        stream_to_file(port, file)
-
-      {^port, {:exit_status, 0}} ->
-        :ok
-
-      {^port, {:exit_status, code}} ->
-        Mix.raise("Partition backup failed (ssh/dd exited with code #{code})")
-    after
-      600_000 ->
-        Mix.raise("Partition backup timed out after 10 minutes")
-    end
-  end
-
-  defp prepare_onboard(host, device, ssh_opts) do
+  defp prepare_onboard(session, device) do
     onboard_partition = device.onboard_partition
     kernel_version = device.kernel_version
 
     # Ensure onboard storage is mounted
     SSH.run!(
-      host,
-      "mountpoint -q #{@onboard_mount} || mount #{onboard_partition} #{@onboard_mount}",
-      ssh_opts
+      session,
+      "mountpoint -q #{@onboard_mount} || mount #{onboard_partition} #{@onboard_mount}"
     )
 
     # Create .nerves directory structure for kernel modules
@@ -233,12 +198,12 @@ defmodule Mix.Tasks.Kobo.Install do
       |> Enum.uniq()
       |> Enum.join(" ")
 
-    SSH.run!(host, "mkdir -p #{module_dirs}", ssh_opts)
+    SSH.run!(session, "mkdir -p #{module_dirs}")
 
     Mix.shell().info("  Created #{@onboard_mount}/#{@nerves_dir}/ directory structure")
   end
 
-  defp upload_kernel_modules(host, device, ssh_opts) do
+  defp upload_kernel_modules(session, device) do
     kernel_version = device.kernel_version
 
     for {name, rel_path} <- device.kernel_modules do
@@ -246,7 +211,7 @@ defmodule Mix.Tasks.Kobo.Install do
       remote_path = "#{@onboard_mount}/#{@nerves_dir}/modules/#{kernel_version}/#{rel_path}"
 
       Mix.shell().info("  Uploading #{name}.ko")
-      SSH.upload!(host, local_path, remote_path, ssh_opts)
+      SSH.upload!(session, local_path, remote_path)
     end
   end
 
@@ -292,33 +257,18 @@ defmodule Mix.Tasks.Kobo.Install do
       )
   end
 
-  defp upload_firmware_image(host, image_name, ssh_opts) do
+  defp upload_firmware_image(session, image_name) do
     remote_path = "#{@onboard_mount}/#{@nerves_dir}/#{image_name}"
+    local_size = File.stat!(image_name).size
 
     Mix.shell().info("  Uploading #{image_name} -> #{remote_path}")
 
-    # Use a generous timeout for the firmware image (can be >100MB)
-    SSH.upload!(host, image_name, remote_path, Keyword.put(ssh_opts, :timeout, 600_000))
+    SSH.upload!(session, image_name, remote_path, timeout: 600_000)
 
-    # Verify upload by checking remote file size
-    {:ok, remote_size_str} =
-      SSH.run(host, "stat -c %s #{remote_path}", ssh_opts)
-
-    local_size = File.stat!(image_name).size
-    remote_size = String.to_integer(String.trim(remote_size_str))
-
-    if local_size != remote_size do
-      Mix.raise(
-        "Size mismatch after upload!\n" <>
-          "  Local:  #{format_size(local_size)}\n" <>
-          "  Remote: #{format_size(remote_size)}"
-      )
-    end
-
-    Mix.shell().info("  Upload verified (#{format_size(remote_size)})")
+    Mix.shell().info("  Upload complete (#{format_size(local_size)})")
   end
 
-  defp install_init_nerves(host, device, image_name, ssh_opts) do
+  defp install_init_nerves(session, device, image_name) do
     # Read the init-nerves template from priv/ and substitute placeholders
     template_path = Application.app_dir(:kobo_firmware, "priv/init-nerves")
 
@@ -356,10 +306,10 @@ defmodule Mix.Tasks.Kobo.Install do
 
     try do
       # Back up stock init if not already backed up
-      case SSH.run(host, "test -f /bin/init.stock && echo exists || echo missing", ssh_opts) do
+      case SSH.run(session, "test -f /bin/init.stock && echo exists || echo missing") do
         {:ok, "missing"} ->
           Mix.shell().info("  Backing up /bin/init -> /bin/init.stock")
-          SSH.run!(host, "cp /bin/init /bin/init.stock", ssh_opts)
+          SSH.run!(session, "cp /bin/init /bin/init.stock")
 
         {:ok, "exists"} ->
           Mix.shell().info("  /bin/init.stock already exists, skipping backup")
@@ -370,8 +320,8 @@ defmodule Mix.Tasks.Kobo.Install do
 
       # Upload and install
       Mix.shell().info("  Uploading init-nerves -> /bin/init")
-      SSH.upload!(host, tmp_path, "/bin/init", ssh_opts)
-      SSH.run!(host, "chmod 755 /bin/init", ssh_opts)
+      SSH.upload!(session, tmp_path, "/bin/init")
+      SSH.run!(session, "chmod 755 /bin/init")
     after
       File.rm(tmp_path)
     end
