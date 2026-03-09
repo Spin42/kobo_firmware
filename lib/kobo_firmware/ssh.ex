@@ -747,7 +747,22 @@ defmodule KoboFirmware.SSH do
                 {0, state}
             end
 
-          # Step 2: Start busybox httpd serving the .nerves directory
+          # Step 2: Kill any leftover httpd, then start a fresh one
+          kill_marker = make_marker()
+          k_start = "===START_#{kill_marker}==="
+          k_end = "===END_#{kill_marker}_"
+
+          send_raw(
+            state,
+            "echo '#{k_start}'; kill $(pidof httpd) 2>/dev/null; sleep 0.5; echo '#{k_end}'$?'==='\n"
+          )
+
+          state =
+            case collect_marked_output(state, k_start, k_end, 10_000) do
+              {:ok, _, _, state} -> state
+              {:error, _, state} -> state
+            end
+
           httpd_marker = make_marker()
           h_start = "===START_#{httpd_marker}==="
           h_end = "===END_#{httpd_marker}_"
