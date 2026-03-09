@@ -179,7 +179,24 @@ defmodule KoboFirmware.SSH do
   @spec stream_download(pid(), String.t(), String.t(), keyword()) :: :ok | {:error, term()}
   def stream_download(session, remote_path, local_path, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 1_800_000)
-    GenServer.call(session, {:stream_download, remote_path, local_path, opts}, timeout + 5_000)
+    on_progress = Keyword.get(opts, :on_progress)
+
+    File.mkdir_p!(Path.dirname(local_path))
+
+    # Phase 1: dd + httpd (runs in GenServer)
+    case GenServer.call(session, {:stream_download_prepare, remote_path, opts}, timeout + 5_000) do
+      {:ok, url, total_bytes} ->
+        # Phase 2: HTTP download (runs in caller's process)
+        result = http_download(url, local_path, total_bytes, on_progress)
+
+        # Phase 3: cleanup (runs in GenServer)
+        GenServer.call(session, :stream_download_cleanup, 30_000)
+
+        result
+
+      {:error, _reason} = error ->
+        error
+    end
   end
 
   @doc """
@@ -314,13 +331,21 @@ defmodule KoboFirmware.SSH do
     end
   end
 
-  def handle_call({:stream_download, remote_path, local_path, opts}, _from, state) do
-    result = do_stream_download(state, remote_path, local_path, opts)
+  def handle_call({:stream_download_prepare, remote_path, opts}, _from, state) do
+    result = do_stream_download_prepare(state, remote_path, opts)
 
     case result do
-      {:ok, new_state} -> {:reply, :ok, new_state}
-      {:error, reason, new_state} -> {:reply, {:error, reason}, new_state}
+      {:ok, url, total_bytes, new_state} ->
+        {:reply, {:ok, url, total_bytes}, new_state}
+
+      {:error, reason, new_state} ->
+        {:reply, {:error, reason}, new_state}
     end
+  end
+
+  def handle_call(:stream_download_cleanup, _from, state) do
+    state = do_stream_download_cleanup(state)
+    {:reply, :ok, state}
   end
 
   @impl true
@@ -695,162 +720,130 @@ defmodule KoboFirmware.SSH do
     end
   end
 
-  defp do_stream_download(state, remote_path, local_path, opts) do
-    File.mkdir_p!(Path.dirname(local_path))
+  @http_port 8888
 
+  defp do_stream_download_prepare(state, remote_path, opts) do
     dd_timeout = Keyword.get(opts, :dd_timeout, 600_000)
-    on_progress = Keyword.get(opts, :on_progress)
-
-    # We use a three-step approach to work around the Kobo's broken scp/sftp:
-    #   1. dd the device/file to a temp file on onboard storage (fast local I/O)
-    #   2. Serve it via busybox httpd
-    #   3. Download via HTTP from the host (fast network I/O)
 
     temp_name = "backup_#{make_marker()}.img"
     temp_remote = "/mnt/onboard/.nerves/#{temp_name}"
-    http_port = 8888
 
-    try do
-      # Step 1: dd to onboard storage
-      dd_cmd = "dd if='#{remote_path}' of='#{temp_remote}' bs=1M"
+    # Step 1: dd to onboard storage
+    dd_cmd = "dd if='#{remote_path}' of='#{temp_remote}' bs=1M"
 
-      marker = make_marker()
-      start_marker = "===START_#{marker}==="
-      end_marker = "===END_#{marker}_"
+    marker = make_marker()
+    start_marker = "===START_#{marker}==="
+    end_marker = "===END_#{marker}_"
 
-      send_raw(
-        state,
-        "echo '#{start_marker}'; #{dd_cmd} 2>&1; echo '#{end_marker}'$?'==='\n"
-      )
+    send_raw(
+      state,
+      "echo '#{start_marker}'; #{dd_cmd} 2>&1; echo '#{end_marker}'$?'==='\n"
+    )
 
-      case collect_marked_output(state, start_marker, end_marker, dd_timeout) do
-        {:ok, _output, 0, state} ->
-          # Get the file size for progress reporting
-          sz_marker = make_marker()
-          sz_start = "===START_#{sz_marker}==="
-          sz_end = "===END_#{sz_marker}_"
-
-          send_raw(
-            state,
-            "echo '#{sz_start}'; stat -c %s '#{temp_remote}'; echo '#{sz_end}'$?'==='\n"
-          )
-
-          {total_bytes, state} =
-            case collect_marked_output(state, sz_start, sz_end, 10_000) do
-              {:ok, output, 0, state} ->
-                case Integer.parse(String.trim(output)) do
-                  {size, _} -> {size, state}
-                  :error -> {0, state}
-                end
-
-              {_, _, _, state} ->
-                {0, state}
-            end
-
-          # Step 2: Kill any leftover httpd, then start a fresh one
-          kill_marker = make_marker()
-          k_start = "===START_#{kill_marker}==="
-          k_end = "===END_#{kill_marker}_"
-
-          send_raw(
-            state,
-            "echo '#{k_start}'; kill $(pidof httpd) 2>/dev/null; sleep 0.5; echo '#{k_end}'$?'==='\n"
-          )
-
-          state =
-            case collect_marked_output(state, k_start, k_end, 10_000) do
-              {:ok, _, _, state} -> state
-              {:error, _, state} -> state
-            end
-
-          httpd_marker = make_marker()
-          h_start = "===START_#{httpd_marker}==="
-          h_end = "===END_#{httpd_marker}_"
-
-          send_raw(
-            state,
-            "echo '#{h_start}'; busybox httpd -p #{http_port} -h /mnt/onboard/.nerves 2>&1; echo '#{h_end}'$?'==='\n"
-          )
-
-          case collect_marked_output(state, h_start, h_end, 10_000) do
-            {:ok, _output, 0, state} ->
-              # Step 3: Download via HTTP using :httpc
-              result =
-                http_download(
-                  state.host,
-                  http_port,
-                  temp_name,
-                  local_path,
-                  total_bytes,
-                  on_progress
-                )
-
-              # Kill httpd and clean up temp file
-              cleanup_marker = make_marker()
-              c_start = "===START_#{cleanup_marker}==="
-              c_end = "===END_#{cleanup_marker}_"
-
-              send_raw(
-                state,
-                "echo '#{c_start}'; kill $(pidof httpd) 2>/dev/null; rm -f '#{temp_remote}'; echo '#{c_end}'$?'==='\n"
-              )
-
-              state =
-                case collect_marked_output(state, c_start, c_end, 10_000) do
-                  {:ok, _, _, state} -> state
-                  {:error, _, state} -> state
-                end
-
-              case result do
-                :ok -> {:ok, state}
-                {:error, reason} -> {:error, reason, state}
-              end
-
-            {:ok, output, code, state} ->
-              {:error, "httpd failed to start (exit #{code}): #{output}", state}
-
-            {:error, reason, state} ->
-              {:error, reason, state}
-          end
-
-        {:ok, output, code, state} ->
-          {:error, "dd failed (exit #{code}): #{String.slice(output, 0, 200)}", state}
-
-        {:error, reason, state} ->
-          {:error, reason, state}
-      end
-    rescue
-      e ->
-        # Best-effort cleanup on exception
-        cleanup_marker = make_marker()
-        c_start = "===START_#{cleanup_marker}==="
-        c_end = "===END_#{cleanup_marker}_"
+    case collect_marked_output(state, start_marker, end_marker, dd_timeout) do
+      {:ok, _output, 0, state} ->
+        # Get the file size for progress reporting
+        sz_marker = make_marker()
+        sz_start = "===START_#{sz_marker}==="
+        sz_end = "===END_#{sz_marker}_"
 
         send_raw(
           state,
-          "echo '#{c_start}'; kill $(pidof httpd) 2>/dev/null; rm -f '#{temp_remote}'; echo '#{c_end}'$?'==='\n"
+          "echo '#{sz_start}'; stat -c %s '#{temp_remote}'; echo '#{sz_end}'$?'==='\n"
+        )
+
+        {total_bytes, state} =
+          case collect_marked_output(state, sz_start, sz_end, 10_000) do
+            {:ok, output, 0, state} ->
+              case Integer.parse(String.trim(output)) do
+                {size, _} -> {size, state}
+                :error -> {0, state}
+              end
+
+            {_, _, _, state} ->
+              {0, state}
+          end
+
+        # Kill any leftover httpd, then start a fresh one
+        kill_marker = make_marker()
+        k_start = "===START_#{kill_marker}==="
+        k_end = "===END_#{kill_marker}_"
+
+        send_raw(
+          state,
+          "echo '#{k_start}'; kill $(pidof httpd) 2>/dev/null; sleep 0.5; echo '#{k_end}'$?'==='\n"
         )
 
         state =
-          case collect_marked_output(state, c_start, c_end, 5_000) do
+          case collect_marked_output(state, k_start, k_end, 10_000) do
             {:ok, _, _, state} -> state
             {:error, _, state} -> state
           end
 
-        {:error, Exception.message(e), state}
+        httpd_marker = make_marker()
+        h_start = "===START_#{httpd_marker}==="
+        h_end = "===END_#{httpd_marker}_"
+
+        send_raw(
+          state,
+          "echo '#{h_start}'; busybox httpd -p #{@http_port} -h /mnt/onboard/.nerves 2>&1; echo '#{h_end}'$?'==='\n"
+        )
+
+        case collect_marked_output(state, h_start, h_end, 10_000) do
+          {:ok, _output, 0, state} ->
+            url = "http://#{state.host}:#{@http_port}/#{temp_name}"
+            # Store temp_remote for cleanup
+            state = Map.put(state, :stream_temp_remote, temp_remote)
+            {:ok, url, total_bytes, state}
+
+          {:ok, output, code, state} ->
+            {:error, "httpd failed to start (exit #{code}): #{output}", state}
+
+          {:error, reason, state} ->
+            {:error, reason, state}
+        end
+
+      {:ok, output, code, state} ->
+        {:error, "dd failed (exit #{code}): #{String.slice(output, 0, 200)}", state}
+
+      {:error, reason, state} ->
+        {:error, reason, state}
     end
   end
 
-  defp http_download(host, port, filename, local_path, total_bytes, on_progress) do
+  defp do_stream_download_cleanup(state) do
+    temp_remote = Map.get(state, :stream_temp_remote, "")
+
+    cleanup_marker = make_marker()
+    c_start = "===START_#{cleanup_marker}==="
+    c_end = "===END_#{cleanup_marker}_"
+
+    send_raw(
+      state,
+      "echo '#{c_start}'; kill $(pidof httpd) 2>/dev/null; rm -f '#{temp_remote}'; echo '#{c_end}'$?'==='\n"
+    )
+
+    state =
+      case collect_marked_output(state, c_start, c_end, 10_000) do
+        {:ok, _, _, state} -> state
+        {:error, _, state} -> state
+      end
+
+    Map.delete(state, :stream_temp_remote)
+  end
+
+  # HTTP download — runs in the caller's process, not the GenServer
+  defp http_download(url, local_path, total_bytes, on_progress) do
     Application.ensure_all_started(:inets)
 
-    url = ~c"http://#{host}:#{port}/#{filename}"
+    url_charlist = String.to_charlist(url)
 
-    # Use :httpc in streaming mode so we can report progress as data arrives
-    case :httpc.request(:get, {url, []}, [{:timeout, 600_000}, {:connect_timeout, 10_000}], [
-           {:sync, false},
-           {:stream, :self}
-         ]) do
+    case :httpc.request(
+           :get,
+           {url_charlist, []},
+           [{:timeout, 600_000}, {:connect_timeout, 10_000}],
+           [{:sync, false}, {:stream, :self}]
+         ) do
       {:ok, request_id} ->
         fd = File.open!(local_path, [:write, :raw])
         result = http_receive_loop(request_id, fd, 0, total_bytes, on_progress)
