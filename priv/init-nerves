@@ -1,13 +1,4 @@
 #!/bin/sh
-#
-# init-nerves — replaces /sbin/init on stock Kobo
-#
-# The kernel calls this script directly as PID 1.
-#
-# If the user taps the screen within 10 seconds, we pivot into the Nerves
-# rootfs stored as a loop image on the onboard FAT32 partition.
-# Otherwise we hand off to busybox init which runs the stock rcS.
-#
 
 set +e
 
@@ -16,6 +7,7 @@ export PATH
 
 BB=/bin/busybox
 
+SERIAL=/dev/ttyS0
 ROOT_DEV=@@ROOT_DEV@@
 ONBOARD_DEV=@@ONBOARD_DEV@@
 
@@ -28,18 +20,17 @@ MODULES_DIR=@@MODULES_DIR@@
 NERVES_ATTEMPTED=0
 
 log() {
-    echo "init-nerves: $*"
+    echo "kobo-init: $*"
 }
 
 cleanup() {
-    losetup -d /dev/loop0 2>/dev/null
+    losetup -d /dev/loop0
     umount -l "$NEWROOT" >/dev/null 2>&1 || umount "$NEWROOT" >/dev/null 2>&1 || :
     umount -l "$ONBOARD_MNT" >/dev/null 2>&1 || umount "$ONBOARD_MNT" >/dev/null 2>&1 || :
 }
 
-tap_detected() {
-    log "waiting for tap on $PUSH_DEV (10s timeout)"
-
+push_detected() {
+    log "checking for push event on $PUSH_DEV (max 10s)"
     i=0
     while [ ! -e "$PUSH_DEV" ] && [ $i -lt 50 ]; do
         "$BB" sleep 0.2 2>/dev/null || sleep 0.2
@@ -47,67 +38,68 @@ tap_detected() {
     done
     [ -e "$PUSH_DEV" ] || return 1
 
-    "$BB" timeout -s TERM 10 "$BB" dd if="$PUSH_DEV" of=/dev/null \
-        bs=24 count=1 >/dev/null 2>&1
+    "$BB" timeout -s TERM 10 "$BB" dd if="$PUSH_DEV" of=/dev/null bs=24 count=1 >/dev/null 2>&1
     [ $? -eq 0 ]
 }
 
-try_nerves_boot() {
-    mkdir -p /proc /sys /dev /tmp /mnt /dev/input \
-             "$ONBOARD_MNT" "$NEWROOT" >/dev/null 2>&1
+try_boot() {
+    [ -w /tmp ] || return 1
+
+    mkdir -p /proc /sys /dev /tmp /mnt /dev/input "$ONBOARD_MNT" "$NEWROOT" >/dev/null 2>&1 || return 1
     mount -t proc proc /proc 2>/dev/null || :
     mount -t sysfs sysfs /sys 2>/dev/null || :
     mount -t devtmpfs devtmpfs /dev 2>/dev/null || :
+    mount -o remount,noatime,nodiratime "$ROOT_DEV" / 2>/dev/null || :
     mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null || :
 
     [ -b "$ONBOARD_DEV" ] || return 1
-    mount -t vfat -o rw,noatime,nodiratime,shortname=mixed,utf8 \
-        "$ONBOARD_DEV" "$ONBOARD_MNT" >/dev/null 2>&1 || return 1
+    mount -t vfat -o rw,noatime,nodiratime,shortname=mixed,utf8 "$ONBOARD_DEV" "$ONBOARD_MNT" >/dev/null 2>&1 || return 1
 
+    log "image"
     img="$ONBOARD_MNT/$IMAGE_PATH"
-    [ -f "$img" ] || { log "image not found: $img"; return 1; }
+    [ -f "$img" ] || return 1
 
-    log "loading kernel modules"
-    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/squashfs/squashfs.ko"
-    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/f2fs/f2fs.ko"
+    log "insmod"
+    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/squashfs/squashfs.ko" 2>/dev/null || :
+    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/f2fs/f2fs.ko" 2>/dev/null || :
 
-    log "setting up loop device"
+    log "losetup"
     losetup -Pf "$img" || return 1
 
-    log "mounting squashfs rootfs"
+    log "mount loop0p1"
     mount -o ro /dev/loop0p1 "$NEWROOT" || return 1
 
-    # pivot_root into the squashfs rootfs
-    mkdir -p "$NEWROOT/.oldroot" "$NEWROOT/dev" "$NEWROOT/tmp"
+    # --- pivot root (squashfs has .oldroot baked in) ---
+    mkdir -p "$NEWROOT/proc" "$NEWROOT/sys" "$NEWROOT/dev" 2>/dev/null || :
     cd "$NEWROOT" 2>/dev/null || return 1
     log "pivot_root"
     pivot_root . .oldroot >/dev/null 2>&1 || return 1
     cd / 2>/dev/null || :
 
-    # Set up device nodes in the new root
+    log "setup /dev"
     mount -t devtmpfs devtmpfs /dev
     mkdir -p /dev/pts /dev/shm
     mount -t devpts devpts /dev/pts
     mount -t tmpfs tmpfs /dev/shm
-    mknod /dev/null c 1 3 2>/dev/null
-    mknod /dev/console c 5 1 2>/dev/null
+    mknod /dev/null c 1 3
+    mknod /dev/console c 5 1
 
-    # Move kernel mounts
+    log "move mounts"
     mount --move /.oldroot/proc /proc
     mount --move /.oldroot/sys /sys
 
-    # Preserve onboard mount, drop old root
+    log "cleanup old root"
     mkdir -p /mnt/onboard
     mount --move /.oldroot/mnt/onboard /mnt/onboard
     umount -l /.oldroot 2>/dev/null || :
 
-    log "exec /sbin/init (Nerves)"
+    log "exec /sbin/init"
     exec /sbin/init
 }
 
 main() {
-    if [ -c /dev/ttyS0 ]; then
-        exec >/dev/ttyS0 2>&1
+    if [ -c "$SERIAL" ]; then
+        exec >"$SERIAL" 2>&1
     elif [ -e /dev/kmsg ]; then
         exec >/dev/kmsg 2>&1
     elif [ -e /dev/console ]; then
@@ -117,12 +109,11 @@ main() {
     trap 'if [ "$NERVES_ATTEMPTED" -eq 1 ]; then cleanup; fi; exec "$BB" init "$@"' 0
 
     log "starting"
-    if tap_detected; then
-        log "tap detected, booting Nerves"
+    if push_detected; then
+        log "push detected"
         NERVES_ATTEMPTED=1
-        try_nerves_boot || { log "Nerves boot failed"; cleanup; }
+        try_boot || { log "alternative boot failed"; cleanup; }
     fi
-
     exec "$BB" init "$@"
 }
 

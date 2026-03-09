@@ -32,6 +32,7 @@ defmodule Mix.Tasks.Kobo.Install do
     * `--backup-dir` - local directory for partition backups (default: "backups")
     * `--skip-backup` - skip the partition backup step
     * `--skip-modules` - skip uploading kernel modules
+    * `--skip-firmware` - skip uploading the firmware image
 
   ## Prerequisites
 
@@ -59,7 +60,8 @@ defmodule Mix.Tasks.Kobo.Install do
           image_name: :string,
           backup_dir: :string,
           skip_backup: :boolean,
-          skip_modules: :boolean
+          skip_modules: :boolean,
+          skip_firmware: :boolean
         ]
       )
 
@@ -70,6 +72,7 @@ defmodule Mix.Tasks.Kobo.Install do
     backup_dir = opts[:backup_dir] || "backups"
     skip_backup? = opts[:skip_backup] || false
     skip_modules? = opts[:skip_modules] || false
+    skip_firmware? = opts[:skip_firmware] || false
 
     device = Manifest.device!(codename)
     ssh_opts = if password, do: [password: password], else: []
@@ -114,8 +117,10 @@ defmodule Mix.Tasks.Kobo.Install do
         end
 
         # Step 5: Upload firmware image
-        step("Uploading firmware image (#{format_size(image_size)})") do
-          upload_firmware_image(session, image_name)
+        unless skip_firmware? do
+          step("Uploading firmware image (#{format_size(image_size)})") do
+            upload_firmware_image(session, image_name)
+          end
         end
 
         # Step 6: Install init-nerves
