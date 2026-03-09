@@ -1,0 +1,163 @@
+defmodule Mix.Tasks.Kobo.Firmware do
+  @shortdoc "Extracts Kobo blobs and builds a Nerves firmware image"
+
+  @moduledoc """
+  Extracts firmware blobs from a Kobo e-reader over SSH and builds a
+  Nerves firmware image ready for deployment.
+
+  This task:
+
+  1. Connects to the Kobo over SSH
+  2. Extracts firmware blobs and binaries into the project's `rootfs_overlay`
+  3. Builds the Nerves firmware with `mix firmware` and `mix firmware.image`
+
+  The resulting `.img` file can then be deployed with `mix kobo.upload`.
+
+  ## Usage
+
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.firmware --host 192.168.1.42
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.firmware --host kobo.local --password secret
+
+  ## Options
+
+    * `--host` - (required) hostname or IP address of the Kobo
+    * `--password` - root password for SSH (if needed; omit for key-based auth)
+    * `--skip-blobs` - skip extracting blobs (use existing rootfs_overlay)
+    * `--image-name` - output image filename (default: "nerves-kobo.img")
+    * `--overlay-dir` - rootfs_overlay path (default: "rootfs_overlay")
+
+  ## Prerequisites
+
+    * SSH access to the Kobo (e.g. via a KoboRoot.tgz hack that installs dropbear)
+    * `sshpass` installed if using password authentication
+    * `fwup` installed for firmware image generation
+    * A Nerves project targeting `nerves_system_kobo_clara_colour`
+  """
+
+  use Mix.Task
+
+  alias KoboFirmware.{SSH, Manifest}
+
+  @impl Mix.Task
+  def run(args) do
+    {opts, _rest, _invalid} =
+      OptionParser.parse(args,
+        strict: [
+          host: :string,
+          password: :string,
+          skip_blobs: :boolean,
+          image_name: :string,
+          overlay_dir: :string
+        ]
+      )
+
+    host = opts[:host] || Mix.raise("--host is required (Kobo hostname or IP)")
+    password = opts[:password]
+    skip_blobs? = opts[:skip_blobs] || false
+    image_name = opts[:image_name] || "nerves-kobo.img"
+    overlay_dir = opts[:overlay_dir] || "rootfs_overlay"
+
+    ssh_opts = if password, do: [password: password], else: []
+
+    unless skip_blobs? do
+      # Step 1: Test SSH connectivity
+      step("Connecting to Kobo at #{host}") do
+        SSH.test_connection!(host, ssh_opts)
+      end
+
+      # Step 2: Extract firmware blobs into rootfs_overlay
+      step("Extracting firmware blobs into #{overlay_dir}") do
+        extract_blobs(host, overlay_dir, ssh_opts)
+      end
+    end
+
+    # Step 3: Build firmware
+    step("Building Nerves firmware") do
+      build_firmware(image_name)
+    end
+
+    Mix.shell().info([
+      "\n",
+      :green,
+      "Firmware image built: ",
+      :reset,
+      image_name,
+      "\n",
+      "Deploy to Kobo with: mix kobo.upload --host #{host}",
+      if(password, do: " --password <password>", else: ""),
+      "\n"
+    ])
+  end
+
+  # -- Step implementations --
+
+  defp extract_blobs(host, overlay_dir, ssh_opts) do
+    overlay_dir = Path.expand(overlay_dir)
+
+    # On a stock Kobo, / is the rootfs (mmcblk0p10),
+    # so files are at their absolute paths.
+    for entry <- Manifest.rootfs_entries() do
+      local_dest = Path.join(overlay_dir, entry.overlay)
+
+      case entry.type do
+        :file ->
+          Mix.shell().info("  Copying #{entry.remote}")
+          SSH.download!(host, entry.remote, local_dest, ssh_opts)
+          File.chmod!(local_dest, 0o755)
+
+        :directory ->
+          Mix.shell().info("  Copying directory #{entry.remote}")
+          SSH.download_recursive!(host, entry.remote, local_dest, ssh_opts)
+
+        :glob ->
+          Mix.shell().info("  Copying glob #{entry.remote}")
+          copy_glob(host, entry.remote, local_dest, ssh_opts)
+      end
+    end
+
+    Mix.shell().info("  Blobs extracted to #{overlay_dir}")
+  end
+
+  defp copy_glob(host, pattern, local_dest, ssh_opts) do
+    case SSH.run(host, "ls -1 #{pattern} 2>/dev/null", ssh_opts) do
+      {:ok, ""} ->
+        Mix.shell().info("    No matches for #{pattern}")
+
+      {:ok, output} ->
+        File.mkdir_p!(local_dest)
+
+        output
+        |> String.split("\n", trim: true)
+        |> Enum.each(fn remote_file ->
+          filename = Path.basename(remote_file)
+          dest = Path.join(local_dest, filename)
+
+          case SSH.run(host, "test -d #{remote_file} && echo dir || echo file", ssh_opts) do
+            {:ok, "dir"} ->
+              SSH.download_recursive!(host, remote_file, dest, ssh_opts)
+
+            _ ->
+              SSH.download!(host, remote_file, dest, ssh_opts)
+          end
+        end)
+
+      {:error, _} ->
+        Mix.shell().info("    No matches for #{pattern}")
+    end
+  end
+
+  defp build_firmware(image_name) do
+    Mix.shell().info("  Running mix firmware...")
+    Mix.Task.run("firmware", [])
+
+    Mix.shell().info("  Running mix firmware.image...")
+    Mix.Task.run("firmware.image", [image_name])
+  end
+
+  # -- Helpers --
+
+  defp step(message, do: block) do
+    Mix.shell().info(["\n", :cyan, "==> ", :reset, message])
+    block
+  end
+end
