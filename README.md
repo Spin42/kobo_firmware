@@ -109,7 +109,7 @@ After installation, reboot the Kobo:
 ssh root@192.168.1.42 reboot
 ```
 
-Press the power button within 10 seconds of boot to start Nerves.
+Press the power button within 10 seconds of boot when the led is blinking to start Nerves.
 Without a button press, the stock Kobo OS boots normally.
 
 ### 3. Ongoing development
