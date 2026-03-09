@@ -162,13 +162,20 @@ defmodule KoboFirmware.SSH do
   @doc """
   Streams a block device (or large file) from the Kobo to a local file.
 
-  Uses `dd | base64` on the remote side and decodes on the fly, so it can
-  handle partition images that are larger than available RAM.
+  Reads the device in 1 MB chunks using `dd` with `skip=`/`count=1`,
+  base64-encoding each chunk separately. This avoids saturating the PTY
+  buffer or running out of memory on either side.
+
+  ## Options
+
+    * `:timeout` - total timeout in ms (default 1_800_000 = 30 min)
+    * `:chunk_timeout` - per-chunk timeout in ms (default 60_000)
+    * `:on_progress` - `fun(bytes_so_far, total_bytes) -> :ok` called after each chunk
   """
   @spec stream_download(pid(), String.t(), String.t(), keyword()) :: :ok | {:error, term()}
   def stream_download(session, remote_path, local_path, opts \\ []) do
-    timeout = Keyword.get(opts, :timeout, 600_000)
-    GenServer.call(session, {:stream_download, remote_path, local_path}, timeout + 5_000)
+    timeout = Keyword.get(opts, :timeout, 1_800_000)
+    GenServer.call(session, {:stream_download, remote_path, local_path, opts}, timeout + 5_000)
   end
 
   @doc """
@@ -303,8 +310,8 @@ defmodule KoboFirmware.SSH do
     end
   end
 
-  def handle_call({:stream_download, remote_path, local_path}, _from, state) do
-    result = do_stream_download(state, remote_path, local_path)
+  def handle_call({:stream_download, remote_path, local_path, opts}, _from, state) do
+    result = do_stream_download(state, remote_path, local_path, opts)
 
     case result do
       {:ok, new_state} -> {:reply, :ok, new_state}
@@ -684,40 +691,110 @@ defmodule KoboFirmware.SSH do
     end
   end
 
-  defp do_stream_download(state, remote_path, local_path) do
+  defp do_stream_download(state, remote_path, local_path, opts) do
     File.mkdir_p!(Path.dirname(local_path))
 
-    marker = make_marker()
-    start_marker = "===START_#{marker}==="
-    end_marker = "===END_#{marker}_"
+    chunk_timeout = Keyword.get(opts, :chunk_timeout, 60_000)
+    on_progress = Keyword.get(opts, :on_progress)
 
-    # Use dd with a reasonable block size, pipe through base64
+    # Step 1: Get the total size of the device/file
+    size_marker = make_marker()
+    s_start = "===START_#{size_marker}==="
+    s_end = "===END_#{size_marker}_"
+
     send_raw(
       state,
-      "echo '#{start_marker}'; dd if='#{remote_path}' bs=1M 2>/dev/null | base64; echo '#{end_marker}'$?'==='\n"
+      "echo '#{s_start}'; blockdev --getsize64 '#{remote_path}' 2>/dev/null || stat -c %s '#{remote_path}' 2>/dev/null || echo UNKNOWN; echo '#{s_end}'$?'==='\n"
     )
 
-    # For large files, we collect the full output then decode.
-    # The Kobo's partitions are typically < 1GB so this fits in memory.
-    case collect_marked_output(state, start_marker, end_marker, 600_000) do
-      {:ok, b64_output, 0, new_state} ->
-        clean_b64 = b64_output |> String.replace(~r/\s+/, "")
-
-        case Base.decode64(clean_b64) do
-          {:ok, data} ->
-            File.write!(local_path, data)
-            {:ok, new_state}
+    case collect_marked_output(state, s_start, s_end, chunk_timeout) do
+      {:ok, output, 0, state} ->
+        case Integer.parse(String.trim(output)) do
+          {total_bytes, _} ->
+            do_chunked_download(
+              state,
+              remote_path,
+              local_path,
+              total_bytes,
+              chunk_timeout,
+              on_progress
+            )
 
           :error ->
-            {:error, "Failed to decode base64 partition data", new_state}
+            {:error, "Cannot determine size: #{output}", state}
         end
 
-      {:ok, output, code, new_state} ->
-        {:error, "Remote dd|base64 failed (exit #{code}): #{String.slice(output, 0, 200)}",
-         new_state}
+      {:ok, _, _, state} ->
+        {:error, "Cannot determine device size", state}
 
-      {:error, reason, new_state} ->
-        {:error, reason, new_state}
+      {:error, reason, state} ->
+        {:error, reason, state}
+    end
+  end
+
+  defp do_chunked_download(
+         state,
+         remote_path,
+         local_path,
+         total_bytes,
+         chunk_timeout,
+         on_progress
+       ) do
+    chunk_size = 1_048_576
+    total_chunks = div(total_bytes + chunk_size - 1, chunk_size)
+
+    # Truncate/create the output file
+    File.write!(local_path, "")
+    fd = File.open!(local_path, [:append, :raw])
+
+    result =
+      Enum.reduce_while(0..(total_chunks - 1), {:ok, state}, fn chunk_idx, {:ok, acc_state} ->
+        marker = make_marker()
+        start_marker = "===START_#{marker}==="
+        end_marker = "===END_#{marker}_"
+
+        send_raw(
+          acc_state,
+          "echo '#{start_marker}'; dd if='#{remote_path}' bs=#{chunk_size} skip=#{chunk_idx} count=1 2>/dev/null | base64; echo '#{end_marker}'$?'==='\n"
+        )
+
+        case collect_marked_output(acc_state, start_marker, end_marker, chunk_timeout) do
+          {:ok, b64_output, 0, new_state} ->
+            clean_b64 = String.replace(b64_output, ~r/\s+/, "")
+
+            case Base.decode64(clean_b64) do
+              {:ok, data} ->
+                IO.binwrite(fd, data)
+                bytes_so_far = min((chunk_idx + 1) * chunk_size, total_bytes)
+
+                if on_progress, do: on_progress.(bytes_so_far, total_bytes)
+
+                {:cont, {:ok, new_state}}
+
+              :error ->
+                {:halt, {:error, "Failed to decode base64 at chunk #{chunk_idx}", new_state}}
+            end
+
+          {:ok, output, code, new_state} ->
+            {:halt,
+             {:error,
+              "dd failed at chunk #{chunk_idx} (exit #{code}): #{String.slice(output, 0, 200)}",
+              new_state}}
+
+          {:error, reason, new_state} ->
+            {:halt, {:error, reason, new_state}}
+        end
+      end)
+
+    File.close(fd)
+
+    case result do
+      {:ok, final_state} ->
+        {:ok, final_state}
+
+      {:error, reason, final_state} ->
+        File.rm(local_path)
+        {:error, reason, final_state}
     end
   end
 

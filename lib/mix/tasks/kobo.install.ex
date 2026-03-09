@@ -158,22 +158,20 @@ defmodule Mix.Tasks.Kobo.Install do
     timestamp = Calendar.strftime(DateTime.utc_now(), "%Y%m%d_%H%M%S")
     backup_file = Path.join(backup_dir, "#{partition_name}_#{timestamp}.img")
 
-    # Get partition size for progress info
-    case SSH.run(session, "blockdev --getsize64 #{root_partition}") do
-      {:ok, size_str} ->
-        case Integer.parse(String.trim(size_str)) do
-          {size, _} -> Mix.shell().info("  Partition size: #{format_size(size)}")
-          :error -> :ok
-        end
-
-      _ ->
-        :ok
-    end
-
-    Mix.shell().info("  Reading #{root_partition} via dd | base64...")
+    Mix.shell().info("  Reading #{root_partition} in 1 MB chunks...")
     Mix.shell().info("  Saving to: #{backup_file}")
 
-    SSH.stream_download!(session, root_partition, backup_file)
+    progress = fn bytes_so_far, total_bytes ->
+      pct = div(bytes_so_far * 100, max(total_bytes, 1))
+
+      IO.write(
+        "\r  Progress: #{format_size(bytes_so_far)} / #{format_size(total_bytes)} (#{pct}%)"
+      )
+    end
+
+    SSH.stream_download!(session, root_partition, backup_file, on_progress: progress)
+    # Newline after the \r progress line
+    IO.write("\n")
 
     actual_size = File.stat!(backup_file).size
 
