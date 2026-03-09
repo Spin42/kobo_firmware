@@ -827,7 +827,7 @@ defmodule KoboFirmware.SSH do
   end
 
   defp http_download(host, port, filename, local_path, total_bytes, on_progress) do
-    :inets.start()
+    Application.ensure_all_started(:inets)
 
     url = ~c"http://#{host}:#{port}/#{filename}"
 
