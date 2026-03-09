@@ -1,52 +1,155 @@
 defmodule KoboFirmware.Manifest do
   @moduledoc """
-  Defines the files that must be extracted from the Kobo's stock OS partition
-  and placed into the Nerves rootfs_overlay so they are baked into the firmware.
+  Device-specific configuration and blob manifests for Kobo e-readers.
 
-  These are the same files that `BlobCopy` copies at runtime, but here we
-  copy them at build time over SSH so the firmware is self-contained.
+  Each supported device is identified by a codename (e.g. `"spa_colour"` for
+  the Kobo Clara Colour). The manifest defines which proprietary files to
+  extract from the stock OS, plus hardware details like partition layout and
+  kernel version.
+
+  ## Built-in devices
+
+  | Codename       | Model              | Kernel  |
+  |----------------|--------------------|---------|
+  | `spa_colour`   | Kobo Clara Colour  | 4.9.77  |
+
+  ## Overriding via application config
+
+  To override the built-in manifest for a device, or to add a new device
+  entirely, set the `:device` key in your project's config:
+
+      # config/config.exs
+      config :kobo_firmware, :device, %{
+        codename: "spa_colour",
+        entries: [
+          %{remote: "/usr/bin/mdpd", overlay: "usr/bin/mdpd", type: :file},
+          # ... your custom entries
+        ]
+      }
+
+  Any keys you provide are merged on top of the built-in defaults for that
+  codename. If the codename isn't built-in, a full device map is required.
   """
+
+  @type entry :: %{
+          remote: String.t(),
+          overlay: String.t(),
+          type: :file | :directory | :glob
+        }
+
+  @type device :: %{
+          codename: String.t(),
+          name: String.t(),
+          kernel_version: String.t(),
+          root_partition: String.t(),
+          onboard_partition: String.t(),
+          power_button_device: String.t(),
+          kernel_modules: [{String.t(), String.t()}],
+          nerves_system: String.t(),
+          entries: [entry()]
+        }
+
+  @builtin_devices %{
+    "spa_colour" => %{
+      codename: "spa_colour",
+      name: "Kobo Clara Colour",
+      kernel_version: "4.9.77",
+      root_partition: "/dev/mmcblk0p10",
+      onboard_partition: "/dev/mmcblk0p12",
+      power_button_device: "/dev/input/event1",
+      kernel_modules: [
+        {"squashfs", "kernel/fs/squashfs/squashfs.ko"},
+        {"f2fs", "kernel/fs/f2fs/f2fs.ko"}
+      ],
+      nerves_system: "nerves_system_kobo_clara_colour",
+      entries: [
+        # E-ink display
+        %{remote: "/usr/bin/mdpd", overlay: "usr/bin/mdpd", type: :file},
+        %{remote: "/sbin/nvram_daemon", overlay: "sbin/nvram_daemon", type: :file},
+        %{remote: "/lib/libnvram.so", overlay: "lib/libnvram.so", type: :file},
+        %{remote: "/lib/libnvram_custom.so", overlay: "lib/libnvram_custom.so", type: :file},
+        # WiFi
+        %{remote: "/lib/firmware", overlay: "lib/firmware", type: :directory},
+        %{remote: "/usr/bin/wmt_loader", overlay: "usr/bin/wmt_loader", type: :file},
+        %{remote: "/usr/bin/wmt_launcher", overlay: "usr/bin/wmt_launcher", type: :file},
+        %{remote: "/etc/Wireless", overlay: "etc/Wireless", type: :directory},
+        %{remote: "/etc/*wmt*", overlay: "etc", type: :glob},
+        %{remote: "/etc/*WMT*", overlay: "etc", type: :glob}
+      ]
+    }
+  }
 
   @doc """
-  Returns the list of files/directories to extract from the Kobo's root
-  filesystem (partition /dev/mmcblk0p10).
-
-  Each entry is a map with:
-    * `:remote` - absolute path on the Kobo
-    * `:overlay` - path relative to the rootfs_overlay directory
-    * `:type` - `:file`, `:directory`, or `:glob`
+  Returns the list of known device codenames.
   """
-  @spec rootfs_entries() :: [map()]
-  def rootfs_entries do
-    eink_entries() ++ wifi_entries()
+  @spec codenames() :: [String.t()]
+  def codenames do
+    Map.keys(@builtin_devices)
   end
 
   @doc """
-  Files needed for the e-ink display subsystem (mdpd, nvram).
+  Returns the full device configuration for the given codename.
+
+  Looks up built-in defaults first, then merges any overrides from
+  application config (`:kobo_firmware, :device`). If the app config
+  specifies a matching codename, its keys override the built-in values.
+
+  Raises if the codename is unknown and no app config provides it.
   """
-  @spec eink_entries() :: [map()]
-  def eink_entries do
-    [
-      %{remote: "/usr/bin/mdpd", overlay: "usr/bin/mdpd", type: :file},
-      %{remote: "/sbin/nvram_daemon", overlay: "sbin/nvram_daemon", type: :file},
-      %{remote: "/lib/libnvram.so", overlay: "lib/libnvram.so", type: :file},
-      %{remote: "/lib/libnvram_custom.so", overlay: "lib/libnvram_custom.so", type: :file}
-    ]
+  @spec device!(String.t()) :: device()
+  def device!(codename) do
+    builtin = Map.get(@builtin_devices, codename)
+    app_override = Application.get_env(:kobo_firmware, :device)
+
+    case {builtin, app_override} do
+      {nil, nil} ->
+        known = codenames() |> Enum.map_join(", ", &inspect/1)
+
+        Mix.raise(
+          "Unknown device codename: #{inspect(codename)}\n" <>
+            "Known devices: #{known}\n\n" <>
+            "Either use a built-in codename or configure the device in your config:\n\n" <>
+            "    config :kobo_firmware, :device, %{\n" <>
+            "      codename: #{inspect(codename)},\n" <>
+            "      name: \"My Kobo\",\n" <>
+            "      kernel_version: \"4.9.77\",\n" <>
+            "      ...\n" <>
+            "    }"
+        )
+
+      {nil, %{codename: ^codename} = override} ->
+        validate_device!(override)
+
+      {defaults, %{codename: ^codename} = override} ->
+        Map.merge(defaults, override) |> validate_device!()
+
+      {defaults, _no_match} ->
+        defaults
+    end
   end
 
-  @doc """
-  Files needed for WiFi (firmware blobs, WMT tools, config).
-  """
-  @spec wifi_entries() :: [map()]
-  def wifi_entries do
-    [
-      %{remote: "/lib/firmware", overlay: "lib/firmware", type: :directory},
-      %{remote: "/usr/bin/wmt_loader", overlay: "usr/bin/wmt_loader", type: :file},
-      %{remote: "/usr/bin/wmt_launcher", overlay: "usr/bin/wmt_launcher", type: :file},
-      %{remote: "/etc/Wireless", overlay: "etc/Wireless", type: :directory},
-      # Glob entries: all wmt/WMT config files in /etc
-      %{remote: "/etc/*wmt*", overlay: "etc", type: :glob},
-      %{remote: "/etc/*WMT*", overlay: "etc", type: :glob}
-    ]
+  @required_keys [
+    :codename,
+    :name,
+    :kernel_version,
+    :root_partition,
+    :onboard_partition,
+    :power_button_device,
+    :kernel_modules,
+    :nerves_system,
+    :entries
+  ]
+
+  defp validate_device!(device) do
+    missing = Enum.filter(@required_keys, &(not Map.has_key?(device, &1)))
+
+    if missing != [] do
+      Mix.raise(
+        "Device config for #{inspect(device[:codename])} is missing required keys: " <>
+          inspect(missing)
+      )
+    end
+
+    device
   end
 end

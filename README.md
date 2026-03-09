@@ -14,9 +14,9 @@ automates three things:
    copied from the running Kobo over SSH and baked into the Nerves
    rootfs overlay at build time, so the firmware image is self-contained.
 
-2. **Partition backup** — the stock OS partition (`/dev/mmcblk0p10`) is
-   streamed to the host machine via `dd` over SSH, giving you a recovery
-   image in case anything goes wrong.
+2. **Partition backup** — the stock OS partition is streamed to the host
+   machine via `dd` over SSH, giving you a recovery image in case
+   anything goes wrong.
 
 3. **Init replacement** — a small shell script (`init-nerves`) replaces
    `/bin/init` on the Kobo. At boot it waits 10 seconds for a power
@@ -25,12 +25,22 @@ automates three things:
    `pivot_root`s into Nerves. If no button press is detected, the stock
    Kobo OS boots normally.
 
+## Supported devices
+
+Each Kobo model is identified by a codename. Built-in devices:
+
+| Codename       | Model              | SoC     | Kernel  |
+|----------------|--------------------|---------|---------|
+| `spa_colour`   | Kobo Clara Colour  | MT8113  | 4.9.77  |
+
+Contributions of new device manifests are welcome.
+
 ## Prerequisites
 
 - A Kobo e-reader with SSH access (e.g. via a `KoboRoot.tgz` hack that
   installs dropbear)
 - The Kobo connected to the same network as the build machine
-- A Nerves project targeting `nerves_system_kobo_clara_colour`
+- A Nerves project with a matching system for the device
 - `sshpass` installed if using password authentication
 - `fwup` installed for firmware image generation
 
@@ -55,7 +65,7 @@ builds the initial firmware image:
 
 ```sh
 MIX_TARGET=nerves_system_kobo_clara_colour \
-  mix kobo.setup --host 192.168.1.42
+  mix kobo.setup --host 192.168.1.42 --device spa_colour
 ```
 
 Options:
@@ -63,6 +73,7 @@ Options:
 | Flag             | Description                              | Default            |
 |------------------|------------------------------------------|--------------------|
 | `--host`         | Kobo hostname or IP (required)           |                    |
+| `--device`       | Device codename (required)               |                    |
 | `--password`     | Root password for SSH                    | key-based auth     |
 | `--skip-blobs`   | Skip blob extraction (reuse existing)    | `false`            |
 | `--image-name`   | Output image filename                    | `nerves-kobo.img`  |
@@ -77,7 +88,7 @@ modules, and installs `init-nerves` as `/bin/init`:
 
 ```sh
 MIX_TARGET=nerves_system_kobo_clara_colour \
-  mix kobo.install --host 192.168.1.42
+  mix kobo.install --host 192.168.1.42 --device spa_colour
 ```
 
 Options:
@@ -85,6 +96,7 @@ Options:
 | Flag              | Description                             | Default            |
 |-------------------|-----------------------------------------|--------------------|
 | `--host`          | Kobo hostname or IP (required)          |                    |
+| `--device`        | Device codename (required)              |                    |
 | `--password`      | Root password for SSH                   | key-based auth     |
 | `--image-name`    | Firmware image filename                 | `nerves-kobo.img`  |
 | `--backup-dir`    | Local directory for partition backups   | `backups`          |
@@ -111,10 +123,50 @@ mix upload      # push to the running device via nerves_ssh
 
 No need to run `mix kobo.setup` or `mix kobo.install` again.
 
-## What gets extracted
+## Overriding the device manifest
 
-The `KoboFirmware.Manifest` module defines the files copied from the
-stock Kobo during setup:
+If the built-in manifest for your device is incomplete or wrong, you can
+override it from your project's config. Any keys you provide are merged
+on top of the built-in defaults for that codename:
+
+```elixir
+# config/config.exs
+config :kobo_firmware, :device, %{
+  codename: "spa_colour",
+  entries: [
+    %{remote: "/usr/bin/mdpd", overlay: "usr/bin/mdpd", type: :file},
+    %{remote: "/lib/my_custom_blob.so", overlay: "lib/my_custom_blob.so", type: :file}
+    # ...
+  ]
+}
+```
+
+To add a completely new device that isn't built-in, provide the full
+device map:
+
+```elixir
+config :kobo_firmware, :device, %{
+  codename: "my_kobo",
+  name: "Kobo Something",
+  kernel_version: "5.4.0",
+  root_partition: "/dev/mmcblk0p10",
+  onboard_partition: "/dev/mmcblk0p12",
+  power_button_device: "/dev/input/event1",
+  kernel_modules: [
+    {"squashfs", "kernel/fs/squashfs/squashfs.ko"},
+    {"f2fs", "kernel/fs/f2fs/f2fs.ko"}
+  ],
+  nerves_system: "nerves_system_my_kobo",
+  entries: [
+    %{remote: "/usr/bin/mdpd", overlay: "usr/bin/mdpd", type: :file}
+    # ...
+  ]
+}
+```
+
+## What gets extracted (spa_colour)
+
+The built-in `spa_colour` manifest extracts these files:
 
 **E-ink display:**
 - `/usr/bin/mdpd`
@@ -132,13 +184,12 @@ stock Kobo during setup:
 ## On-device layout
 
 Everything deployed to the Kobo lives on the onboard FAT32 storage
-(`/dev/mmcblk0p12`, mounted at `/mnt/onboard`) under a `.nerves/`
-directory:
+(mounted at `/mnt/onboard`) under a `.nerves/` directory:
 
 ```
 /mnt/onboard/.nerves/
 ├── nerves-kobo.img                      # firmware image (loop-mounted at boot)
-└── modules/4.9.77/kernel/fs/
+└── modules/<kernel-version>/kernel/fs/
     ├── squashfs/squashfs.ko
     └── f2fs/f2fs.ko
 ```

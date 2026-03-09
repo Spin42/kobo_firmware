@@ -8,10 +8,10 @@ export PATH
 BB=/bin/busybox
 
 SERIAL=/dev/ttyS0
-ROOT_DEV=/dev/mmcblk0p10
-ONBOARD_DEV=/dev/mmcblk0p12
+ROOT_DEV=@@ROOT_DEV@@
+ONBOARD_DEV=@@ONBOARD_DEV@@
 
-PUSH_DEV=/dev/input/event1
+PUSH_DEV=@@PUSH_DEV@@
 ONBOARD_MNT=/mnt/onboard
 NEWROOT=/mnt/newroot
 MERGED=/mnt/merged

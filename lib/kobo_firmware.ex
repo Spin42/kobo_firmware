@@ -15,10 +15,15 @@ defmodule KoboFirmware do
   After setup and installation, use the standard Nerves workflow:
   `mix firmware` to build and `mix upload` to deploy.
 
+  Both tasks require a `--device` flag with the Kobo codename (e.g.
+  `spa_colour` for the Kobo Clara Colour). See `KoboFirmware.Manifest`
+  for built-in devices and how to override the manifest from your project
+  config.
+
   ## Prerequisites
 
   - A Kobo e-reader with SSH access enabled (e.g. via KoboRoot.tgz hack)
   - The Kobo must be connected to the same network as the build machine
-  - A Nerves project targeting `nerves_system_kobo_clara_colour`
+  - A Nerves project with a matching Nerves system for the device
   """
 end

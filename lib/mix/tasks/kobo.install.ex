@@ -7,25 +7,26 @@ defmodule Mix.Tasks.Kobo.Install do
 
   This task:
 
-  1. Backs up the Kobo's current OS partition (`/dev/mmcblk0p10`) to the host
+  1. Backs up the Kobo's current OS partition to the host
   2. Mounts the onboard storage and creates the `.nerves/` directory structure
-  3. Uploads kernel modules (`squashfs.ko`, `f2fs.ko`) from Nerves build artifacts
+  3. Uploads kernel modules from Nerves build artifacts
   4. Uploads the firmware image to `.nerves/<image-name>` on onboard storage
   5. Installs the bundled `init-nerves` script as `/bin/init` on the Kobo,
-     with the image path baked in to match `--image-name`
+     with device-specific paths and the image location baked in
 
   The partition backup is saved to the host machine (not the Kobo) so it can
   be used for fastboot recovery if the device is bricked.
 
   ## Usage
 
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host 192.168.1.42
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host kobo.local --password secret
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host kobo.local --image-name custom.img
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host 192.168.1.42 --device spa_colour
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host kobo.local --device spa_colour --password secret
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host kobo.local --device spa_colour --image-name custom.img
 
   ## Options
 
     * `--host` - (required) hostname or IP address of the Kobo
+    * `--device` - (required) device codename (e.g. "spa_colour")
     * `--password` - root password for SSH (if needed; omit for key-based auth)
     * `--image-name` - firmware image filename (default: "nerves-kobo.img")
     * `--backup-dir` - local directory for partition backups (default: "backups")
@@ -42,18 +43,10 @@ defmodule Mix.Tasks.Kobo.Install do
 
   use Mix.Task
 
-  alias KoboFirmware.SSH
+  alias KoboFirmware.{SSH, Manifest}
 
-  @root_partition "/dev/mmcblk0p10"
-  @onboard_partition "/dev/mmcblk0p12"
   @onboard_mount "/mnt/onboard"
   @nerves_dir ".nerves"
-  @kernel_version "4.9.77"
-
-  @kernel_modules [
-    {"squashfs", "kernel/fs/squashfs/squashfs.ko"},
-    {"f2fs", "kernel/fs/f2fs/f2fs.ko"}
-  ]
 
   @impl Mix.Task
   def run(args) do
@@ -61,6 +54,7 @@ defmodule Mix.Tasks.Kobo.Install do
       OptionParser.parse(args,
         strict: [
           host: :string,
+          device: :string,
           password: :string,
           image_name: :string,
           backup_dir: :string,
@@ -70,19 +64,23 @@ defmodule Mix.Tasks.Kobo.Install do
       )
 
     host = opts[:host] || Mix.raise("--host is required (Kobo hostname or IP)")
+    codename = opts[:device] || Mix.raise("--device is required (e.g. spa_colour)")
     password = opts[:password]
     image_name = opts[:image_name] || "nerves-kobo.img"
     backup_dir = opts[:backup_dir] || "backups"
     skip_backup? = opts[:skip_backup] || false
     skip_modules? = opts[:skip_modules] || false
 
+    device = Manifest.device!(codename)
     ssh_opts = if password, do: [password: password], else: []
+
+    Mix.shell().info([:cyan, "Device: ", :reset, "#{device.name} (#{device.codename})"])
 
     # Verify firmware image exists
     unless File.exists?(image_name) do
       Mix.raise(
         "Firmware image not found: #{image_name}\n" <>
-          "Build it first with: mix kobo.setup --host #{host}"
+          "Build it first with: mix kobo.setup --host #{host} --device #{codename}"
       )
     end
 
@@ -95,20 +93,20 @@ defmodule Mix.Tasks.Kobo.Install do
 
     # Step 2: Backup OS partition to host
     unless skip_backup? do
-      step("Backing up OS partition #{@root_partition} to #{backup_dir}/") do
-        backup_partition(host, backup_dir, ssh_opts)
+      step("Backing up OS partition #{device.root_partition} to #{backup_dir}/") do
+        backup_partition(host, device, backup_dir, ssh_opts)
       end
     end
 
     # Step 3: Mount onboard storage and prepare directory structure
     step("Preparing onboard storage") do
-      prepare_onboard(host, ssh_opts)
+      prepare_onboard(host, device, ssh_opts)
     end
 
     # Step 4: Upload kernel modules
     unless skip_modules? do
       step("Uploading kernel modules") do
-        upload_kernel_modules(host, ssh_opts)
+        upload_kernel_modules(host, device, ssh_opts)
       end
     end
 
@@ -119,7 +117,7 @@ defmodule Mix.Tasks.Kobo.Install do
 
     # Step 6: Install init-nerves
     step("Installing init-nerves as /bin/init") do
-      install_init_nerves(host, image_name, ssh_opts)
+      install_init_nerves(host, device, image_name, ssh_opts)
     end
 
     Mix.shell().info([
@@ -138,15 +136,18 @@ defmodule Mix.Tasks.Kobo.Install do
 
   # -- Step implementations --
 
-  defp backup_partition(host, backup_dir, ssh_opts) do
+  defp backup_partition(host, device, backup_dir, ssh_opts) do
+    root_partition = device.root_partition
+
     File.mkdir_p!(backup_dir)
 
+    partition_name = root_partition |> String.split("/") |> List.last()
     timestamp = Calendar.strftime(DateTime.utc_now(), "%Y%m%d_%H%M%S")
-    backup_file = Path.join(backup_dir, "mmcblk0p10_#{timestamp}.img")
+    backup_file = Path.join(backup_dir, "#{partition_name}_#{timestamp}.img")
 
     # Get partition size for progress info
     partition_size =
-      case SSH.run(host, "blockdev --getsize64 #{@root_partition}", ssh_opts) do
+      case SSH.run(host, "blockdev --getsize64 #{root_partition}", ssh_opts) do
         {:ok, size_str} ->
           case Integer.parse(String.trim(size_str)) do
             {size, _} -> size
@@ -161,14 +162,14 @@ defmodule Mix.Tasks.Kobo.Install do
       Mix.shell().info("  Partition size: #{format_size(partition_size)}")
     end
 
-    Mix.shell().info("  Reading #{@root_partition} via dd over SSH...")
+    Mix.shell().info("  Reading #{root_partition} via dd over SSH...")
     Mix.shell().info("  Saving to: #{backup_file}")
 
     # Use ssh + dd to stream the partition image directly to the host.
     # This avoids needing free space on the Kobo itself.
     {ssh_bin, ssh_args} = SSH.ssh_command_prefix(ssh_opts)
 
-    dd_command = "dd if=#{@root_partition} bs=4M"
+    dd_command = "dd if=#{root_partition} bs=4M"
     full_args = ssh_args ++ ["root@#{host}", dd_command]
 
     port =
@@ -212,19 +213,22 @@ defmodule Mix.Tasks.Kobo.Install do
     end
   end
 
-  defp prepare_onboard(host, ssh_opts) do
+  defp prepare_onboard(host, device, ssh_opts) do
+    onboard_partition = device.onboard_partition
+    kernel_version = device.kernel_version
+
     # Ensure onboard storage is mounted
     SSH.run!(
       host,
-      "mountpoint -q #{@onboard_mount} || mount #{@onboard_partition} #{@onboard_mount}",
+      "mountpoint -q #{@onboard_mount} || mount #{onboard_partition} #{@onboard_mount}",
       ssh_opts
     )
 
     # Create .nerves directory structure for kernel modules
     module_dirs =
-      @kernel_modules
+      device.kernel_modules
       |> Enum.map(fn {_name, rel_path} ->
-        Path.dirname("#{@onboard_mount}/#{@nerves_dir}/modules/#{@kernel_version}/#{rel_path}")
+        Path.dirname("#{@onboard_mount}/#{@nerves_dir}/modules/#{kernel_version}/#{rel_path}")
       end)
       |> Enum.uniq()
       |> Enum.join(" ")
@@ -234,17 +238,22 @@ defmodule Mix.Tasks.Kobo.Install do
     Mix.shell().info("  Created #{@onboard_mount}/#{@nerves_dir}/ directory structure")
   end
 
-  defp upload_kernel_modules(host, ssh_opts) do
-    for {name, rel_path} <- @kernel_modules do
-      local_path = find_kernel_module(rel_path)
-      remote_path = "#{@onboard_mount}/#{@nerves_dir}/modules/#{@kernel_version}/#{rel_path}"
+  defp upload_kernel_modules(host, device, ssh_opts) do
+    kernel_version = device.kernel_version
+
+    for {name, rel_path} <- device.kernel_modules do
+      local_path = find_kernel_module(device, rel_path)
+      remote_path = "#{@onboard_mount}/#{@nerves_dir}/modules/#{kernel_version}/#{rel_path}"
 
       Mix.shell().info("  Uploading #{name}.ko")
       SSH.upload!(host, local_path, remote_path, ssh_opts)
     end
   end
 
-  defp find_kernel_module(rel_path) do
+  defp find_kernel_module(device, rel_path) do
+    kernel_version = device.kernel_version
+    nerves_system_name = device.nerves_system
+
     # Look for the module in Nerves system artifacts
     nerves_system = System.get_env("NERVES_SYSTEM")
 
@@ -252,14 +261,14 @@ defmodule Mix.Tasks.Kobo.Install do
       [
         # Standard Nerves system artifact location
         nerves_system &&
-          Path.join([nerves_system, "target", "lib", "modules", @kernel_version, rel_path]),
+          Path.join([nerves_system, "target", "lib", "modules", kernel_version, rel_path]),
         # Common development path
         Path.expand(
-          "~/.nerves/artifacts/nerves_system_kobo_clara_colour-portable-*/target/lib/modules/#{@kernel_version}/#{rel_path}"
+          "~/.nerves/artifacts/#{nerves_system_name}-portable-*/target/lib/modules/#{kernel_version}/#{rel_path}"
         ),
         # Direct project path
         Path.expand(
-          "../../../nerves_system_kobo_clara_colour/.nerves/artifacts/nerves_system_kobo_clara_colour-portable-*/target/lib/modules/#{@kernel_version}/#{rel_path}"
+          "../../../#{nerves_system_name}/.nerves/artifacts/#{nerves_system_name}-portable-*/target/lib/modules/#{kernel_version}/#{rel_path}"
         )
       ]
       |> Enum.reject(&is_nil/1)
@@ -309,7 +318,7 @@ defmodule Mix.Tasks.Kobo.Install do
     Mix.shell().info("  Upload verified (#{format_size(remote_size)})")
   end
 
-  defp install_init_nerves(host, image_name, ssh_opts) do
+  defp install_init_nerves(host, device, image_name, ssh_opts) do
     # Read the init-nerves template from priv/ and substitute placeholders
     template_path = Application.app_dir(:kobo_firmware, "priv/init-nerves")
 
@@ -329,12 +338,15 @@ defmodule Mix.Tasks.Kobo.Install do
       end
 
     image_path = "#{@nerves_dir}/#{image_name}"
-    modules_dir = "#{@nerves_dir}/modules/#{@kernel_version}"
+    modules_dir = "#{@nerves_dir}/modules/#{device.kernel_version}"
 
     script =
       template
       |> String.replace("@@IMAGE_PATH@@", image_path)
       |> String.replace("@@MODULES_DIR@@", modules_dir)
+      |> String.replace("@@ROOT_DEV@@", device.root_partition)
+      |> String.replace("@@ONBOARD_DEV@@", device.onboard_partition)
+      |> String.replace("@@PUSH_DEV@@", device.power_button_device)
 
     Mix.shell().info("  Image path baked into init script: #{image_path}")
 

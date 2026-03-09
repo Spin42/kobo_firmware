@@ -19,12 +19,13 @@ defmodule Mix.Tasks.Kobo.Setup do
 
   ## Usage
 
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup --host 192.168.1.42
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup --host kobo.local --password secret
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup --host 192.168.1.42 --device spa_colour
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup --host kobo.local --device spa_colour --password secret
 
   ## Options
 
     * `--host` - (required) hostname or IP address of the Kobo
+    * `--device` - (required) device codename (e.g. "spa_colour")
     * `--password` - root password for SSH (if needed; omit for key-based auth)
     * `--skip-blobs` - skip extracting blobs (use existing rootfs_overlay)
     * `--image-name` - output image filename (default: "nerves-kobo.img")
@@ -35,7 +36,7 @@ defmodule Mix.Tasks.Kobo.Setup do
     * SSH access to the Kobo (e.g. via a KoboRoot.tgz hack that installs dropbear)
     * `sshpass` installed if using password authentication
     * `fwup` installed for firmware image generation
-    * A Nerves project targeting `nerves_system_kobo_clara_colour`
+    * A Nerves project with a matching Nerves system for the device
   """
 
   use Mix.Task
@@ -48,6 +49,7 @@ defmodule Mix.Tasks.Kobo.Setup do
       OptionParser.parse(args,
         strict: [
           host: :string,
+          device: :string,
           password: :string,
           skip_blobs: :boolean,
           image_name: :string,
@@ -56,12 +58,16 @@ defmodule Mix.Tasks.Kobo.Setup do
       )
 
     host = opts[:host] || Mix.raise("--host is required (Kobo hostname or IP)")
+    codename = opts[:device] || Mix.raise("--device is required (e.g. spa_colour)")
     password = opts[:password]
     skip_blobs? = opts[:skip_blobs] || false
     image_name = opts[:image_name] || "nerves-kobo.img"
     overlay_dir = opts[:overlay_dir] || "rootfs_overlay"
 
+    device = Manifest.device!(codename)
     ssh_opts = if password, do: [password: password], else: []
+
+    Mix.shell().info([:cyan, "Device: ", :reset, "#{device.name} (#{device.codename})"])
 
     unless skip_blobs? do
       # Step 1: Test SSH connectivity
@@ -71,7 +77,7 @@ defmodule Mix.Tasks.Kobo.Setup do
 
       # Step 2: Extract firmware blobs into rootfs_overlay
       step("Extracting firmware blobs into #{overlay_dir}") do
-        extract_blobs(host, overlay_dir, ssh_opts)
+        extract_blobs(host, overlay_dir, device, ssh_opts)
       end
     end
 
@@ -87,7 +93,7 @@ defmodule Mix.Tasks.Kobo.Setup do
       :reset,
       "Firmware image built: #{image_name}\n\n",
       "Next step — install on the Kobo:\n",
-      "  mix kobo.install --host #{host}",
+      "  mix kobo.install --host #{host} --device #{codename}",
       if(password, do: " --password <password>", else: ""),
       "\n\n",
       "After installation, subsequent updates use the standard Nerves flow:\n",
@@ -97,12 +103,10 @@ defmodule Mix.Tasks.Kobo.Setup do
 
   # -- Step implementations --
 
-  defp extract_blobs(host, overlay_dir, ssh_opts) do
+  defp extract_blobs(host, overlay_dir, device, ssh_opts) do
     overlay_dir = Path.expand(overlay_dir)
 
-    # On a stock Kobo, / is the rootfs (mmcblk0p10),
-    # so files are at their absolute paths.
-    for entry <- Manifest.rootfs_entries() do
+    for entry <- device.entries do
       local_dest = Path.join(overlay_dir, entry.overlay)
 
       case entry.type do
