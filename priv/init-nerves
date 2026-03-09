@@ -32,7 +32,7 @@ cleanup() {
 }
 
 push_detected() {
-    log "checking for push event on $PUSH_DEV (max 10s)"
+    log "checking for touchscreen tap on $PUSH_DEV (max 10s)"
     i=0
     while [ ! -e "$PUSH_DEV" ] && [ $i -lt 50 ]; do
         "$BB" sleep 0.2 2>/dev/null || sleep 0.2

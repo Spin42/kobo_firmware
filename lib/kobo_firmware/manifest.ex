@@ -43,7 +43,7 @@ defmodule KoboFirmware.Manifest do
           kernel_version: String.t(),
           root_partition: String.t(),
           onboard_partition: String.t(),
-          power_button_device: String.t(),
+          touch_device: String.t(),
           kernel_modules: [{String.t(), String.t()}],
           nerves_system: String.t(),
           entries: [entry()]
@@ -56,7 +56,7 @@ defmodule KoboFirmware.Manifest do
       kernel_version: "4.9.77",
       root_partition: "/dev/mmcblk0p10",
       onboard_partition: "/dev/mmcblk0p12",
-      power_button_device: "/dev/input/event1",
+      touch_device: "/dev/input/event1",
       kernel_modules: [
         {"squashfs", "kernel/fs/squashfs/squashfs.ko"},
         {"f2fs", "kernel/fs/f2fs/f2fs.ko"}
@@ -134,7 +134,7 @@ defmodule KoboFirmware.Manifest do
     :kernel_version,
     :root_partition,
     :onboard_partition,
-    :power_button_device,
+    :touch_device,
     :kernel_modules,
     :nerves_system,
     :entries

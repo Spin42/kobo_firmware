@@ -19,10 +19,10 @@ automates three things:
    anything goes wrong.
 
 3. **Init replacement** — a small shell script (`init-nerves`) replaces
-   `/bin/init` on the Kobo. At boot it waits 10 seconds for a power
-   button press; if detected, it loop-mounts the Nerves image from the
+   `/bin/init` on the Kobo. At boot it waits 10 seconds for a
+   touchscreen tap; if detected, it loop-mounts the Nerves image from the
    onboard FAT32 storage, loads `squashfs.ko` and `f2fs.ko`, and
-   `pivot_root`s into Nerves. If no button press is detected, the stock
+   `pivot_root`s into Nerves. If no tap is detected, the stock
    Kobo OS boots normally.
 
 ## Supported devices
@@ -109,8 +109,8 @@ After installation, reboot the Kobo:
 ssh root@192.168.1.42 reboot
 ```
 
-Press the power button within 10 seconds of boot when the led is blinking to start Nerves.
-Without a button press, the stock Kobo OS boots normally.
+Tap the touchscreen within 10 seconds of boot when the led is blinking to start Nerves.
+Without a tap, the stock Kobo OS boots normally.
 
 ### 3. Ongoing development
 
@@ -151,7 +151,7 @@ config :kobo_firmware, :device, %{
   kernel_version: "5.4.0",
   root_partition: "/dev/mmcblk0p10",
   onboard_partition: "/dev/mmcblk0p12",
-  power_button_device: "/dev/input/event1",
+  touch_device: "/dev/input/event1",
   kernel_modules: [
     {"squashfs", "kernel/fs/squashfs/squashfs.ko"},
     {"f2fs", "kernel/fs/f2fs/f2fs.ko"}

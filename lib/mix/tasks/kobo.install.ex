@@ -346,7 +346,7 @@ defmodule Mix.Tasks.Kobo.Install do
       |> String.replace("@@MODULES_DIR@@", modules_dir)
       |> String.replace("@@ROOT_DEV@@", device.root_partition)
       |> String.replace("@@ONBOARD_DEV@@", device.onboard_partition)
-      |> String.replace("@@PUSH_DEV@@", device.power_button_device)
+      |> String.replace("@@PUSH_DEV@@", device.touch_device)
 
     Mix.shell().info("  Image path baked into init script: #{image_path}")
 
