@@ -1,4 +1,13 @@
 #!/bin/sh
+#
+# init-nerves — replaces /sbin/init on stock Kobo
+#
+# The kernel calls this script directly as PID 1.
+#
+# If the user taps the screen within 10 seconds, we pivot into the Nerves
+# rootfs stored as a loop image on the onboard FAT32 partition.
+# Otherwise we hand off to busybox init which runs the stock rcS.
+#
 
 set +e
 
@@ -6,9 +15,7 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export PATH
 
 BB=/bin/busybox
-PICKEL=/usr/local/Kobo/pickel
 
-SERIAL=/dev/ttyS0
 ROOT_DEV=@@ROOT_DEV@@
 ONBOARD_DEV=@@ONBOARD_DEV@@
 
@@ -23,44 +30,18 @@ NERVES_DIR=.nerves
 NERVES_ATTEMPTED=0
 
 log() {
-    echo "kobo-init: $*"
-}
-
-show_image() {
-    # Show a gzipped raw image via pickel.
-    # Usage: show_image /mnt/onboard/.nerves/image.raw.gz
-    img_file="$1"
-    [ -f "$img_file" ] || return 1
-    zcat "$img_file" | "$PICKEL" showpic >/dev/null 2>&1
+    echo "init-nerves: $*"
 }
 
 cleanup() {
-    losetup -d /dev/loop0
+    losetup -d /dev/loop0 2>/dev/null
     umount -l "$MERGED" >/dev/null 2>&1 || umount "$MERGED" >/dev/null 2>&1 || :
     umount -l "$NEWROOT" >/dev/null 2>&1 || umount "$NEWROOT" >/dev/null 2>&1 || :
     umount -l "$ONBOARD_MNT" >/dev/null 2>&1 || umount "$ONBOARD_MNT" >/dev/null 2>&1 || :
 }
 
-early_setup() {
-    mkdir -p /proc /sys /dev /tmp /mnt /dev/input "$ONBOARD_MNT" "$NEWROOT" "$MERGED" >/dev/null 2>&1 || return 1
-    mount -t proc proc /proc 2>/dev/null || :
-    mount -t sysfs sysfs /sys 2>/dev/null || :
-    mount -t devtmpfs devtmpfs /dev 2>/dev/null || :
-    mount -o remount,noatime,nodiratime "$ROOT_DEV" / 2>/dev/null || :
-    mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null || :
-
-    [ -b "$ONBOARD_DEV" ] || return 1
-    mount -t vfat -o rw,noatime,nodiratime,shortname=mixed,utf8 "$ONBOARD_DEV" "$ONBOARD_MNT" >/dev/null 2>&1 || return 1
-
-    # Initialize the display
-    "$PICKEL" init >/dev/null 2>&1 || :
-}
-
-push_detected() {
-    log "checking for touchscreen tap on $PUSH_DEV (max 10s)"
-
-    # Show the tap-to-boot image
-    show_image "$ONBOARD_MNT/$NERVES_DIR/tap-to-boot.raw.gz"
+tap_detected() {
+    log "waiting for tap on $PUSH_DEV (10s timeout)"
 
     i=0
     while [ ! -e "$PUSH_DEV" ] && [ $i -lt 50 ]; do
@@ -69,69 +50,76 @@ push_detected() {
     done
     [ -e "$PUSH_DEV" ] || return 1
 
-    "$BB" timeout -s TERM 10 "$BB" dd if="$PUSH_DEV" of=/dev/null bs=24 count=1 >/dev/null 2>&1
+    "$BB" timeout -s TERM 10 "$BB" dd if="$PUSH_DEV" of=/dev/null \
+        bs=24 count=1 >/dev/null 2>&1
     [ $? -eq 0 ]
 }
 
-try_boot() {
+try_nerves_boot() {
     [ -w /tmp ] || return 1
 
-    # Show the booting image
-    show_image "$ONBOARD_MNT/$NERVES_DIR/booting-nerves.raw.gz"
+    mkdir -p /proc /sys /dev /tmp /mnt /dev/input \
+             "$ONBOARD_MNT" "$NEWROOT" "$MERGED" >/dev/null 2>&1
+    mount -t proc proc /proc 2>/dev/null || :
+    mount -t sysfs sysfs /sys 2>/dev/null || :
+    mount -t devtmpfs devtmpfs /dev 2>/dev/null || :
+    mount -o remount,noatime,nodiratime "$ROOT_DEV" / 2>/dev/null || :
+    mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null || :
 
-    log "image"
+    [ -b "$ONBOARD_DEV" ] || return 1
+    mount -t vfat -o rw,noatime,nodiratime,shortname=mixed,utf8 \
+        "$ONBOARD_DEV" "$ONBOARD_MNT" >/dev/null 2>&1 || return 1
+
     img="$ONBOARD_MNT/$IMAGE_PATH"
-    [ -f "$img" ] || return 1
+    [ -f "$img" ] || { log "image not found: $img"; return 1; }
 
-    log "insmod"
+    log "loading kernel modules"
     insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/squashfs/squashfs.ko"
     insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/f2fs/f2fs.ko"
 
-    log "losetup"
+    log "setting up loop device"
     losetup -Pf "$img" || return 1
 
-    log "mount loop0p1"
+    log "mounting squashfs rootfs"
     mount -o ro /dev/loop0p1 "$NEWROOT" || return 1
 
-    # --- tmpfs copy for writable root ---
-    log "mount tmpfs for writable root"
+    # tmpfs overlay for writable root
+    log "copying rootfs to tmpfs"
     mkdir -p "$MERGED"
     mount -t tmpfs tmpfs "$MERGED" || return 1
-    log "copy SquashFS root into tmpfs"
     cp -a "$NEWROOT/." "$MERGED/" || return 1
 
-    # --- pivot root ---
+    # pivot_root into the new rootfs
     mkdir -p "$MERGED/.oldroot" "$MERGED/proc" "$MERGED/sys" "$MERGED/dev"
     cd "$MERGED" 2>/dev/null || return 1
     log "pivot_root"
     pivot_root . .oldroot >/dev/null 2>&1 || return 1
     cd / 2>/dev/null || :
 
-    log "setup /dev"
+    # Set up device nodes in the new root
     mount -t devtmpfs devtmpfs /dev
     mkdir -p /dev/pts /dev/shm
     mount -t devpts devpts /dev/pts
     mount -t tmpfs tmpfs /dev/shm
-    mknod /dev/null c 1 3
-    mknod /dev/console c 5 1
+    mknod /dev/null c 1 3 2>/dev/null
+    mknod /dev/console c 5 1 2>/dev/null
 
-    log "move mounts"
+    # Move kernel mounts
     mount --move /.oldroot/proc /proc
     mount --move /.oldroot/sys /sys
 
-    log "cleanup old root"
+    # Preserve onboard mount, drop old root
     mkdir -p /mnt/onboard
     mount --move /.oldroot/mnt/onboard /mnt/onboard
-    # Now clean up the old root (but onboard is preserved)
     umount -l /.oldroot 2>/dev/null || :
 
-    log "exec /sbin/init"
+    log "exec /sbin/init (Nerves)"
     exec /sbin/init
 }
 
 main() {
-    if [ -c "$SERIAL" ]; then
-        exec >"$SERIAL" 2>&1
+    if [ -c /dev/ttyS0 ]; then
+        exec >/dev/ttyS0 2>&1
     elif [ -e /dev/kmsg ]; then
         exec >/dev/kmsg 2>&1
     elif [ -e /dev/console ]; then
@@ -141,16 +129,10 @@ main() {
     trap 'if [ "$NERVES_ATTEMPTED" -eq 1 ]; then cleanup; fi; exec "$BB" init "$@"' 0
 
     log "starting"
-
-    # Mount filesystems and initialize display early so we can show images
-    if early_setup; then
-        if push_detected; then
-            log "tap detected"
-            NERVES_ATTEMPTED=1
-            try_boot || { log "alternative boot failed"; cleanup; }
-        fi
-    else
-        log "early setup failed, falling back to stock init"
+    if tap_detected; then
+        log "tap detected, booting Nerves"
+        NERVES_ATTEMPTED=1
+        try_nerves_boot || { log "Nerves boot failed"; cleanup; }
     fi
 
     exec "$BB" init "$@"

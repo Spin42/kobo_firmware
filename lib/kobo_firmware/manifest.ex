@@ -43,6 +43,7 @@ defmodule KoboFirmware.Manifest do
           kernel_version: String.t(),
           root_partition: String.t(),
           onboard_partition: String.t(),
+          init_bin_partition: String.t(),
           touch_device: String.t(),
           init_path: String.t(),
           kernel_modules: [{String.t(), String.t()}],
@@ -57,6 +58,7 @@ defmodule KoboFirmware.Manifest do
       kernel_version: "4.9.77",
       root_partition: "/dev/mmcblk0p10",
       onboard_partition: "/dev/mmcblk0p12",
+      init_bin_partition: "/dev/mmcblk0p8",
       touch_device: "/dev/input/event1",
       init_path: "/sbin/init",
       kernel_modules: [
@@ -136,6 +138,7 @@ defmodule KoboFirmware.Manifest do
     :kernel_version,
     :root_partition,
     :onboard_partition,
+    :init_bin_partition,
     :touch_device,
     :init_path,
     :kernel_modules,
