@@ -44,6 +44,7 @@ defmodule KoboFirmware.Manifest do
           root_partition: String.t(),
           onboard_partition: String.t(),
           touch_device: String.t(),
+          init_path: String.t(),
           kernel_modules: [{String.t(), String.t()}],
           nerves_system: String.t(),
           entries: [entry()]
@@ -57,6 +58,7 @@ defmodule KoboFirmware.Manifest do
       root_partition: "/dev/mmcblk0p10",
       onboard_partition: "/dev/mmcblk0p12",
       touch_device: "/dev/input/event1",
+      init_path: "/sbin/init",
       kernel_modules: [
         {"squashfs", "kernel/fs/squashfs/squashfs.ko"},
         {"f2fs", "kernel/fs/f2fs/f2fs.ko"}
@@ -135,6 +137,7 @@ defmodule KoboFirmware.Manifest do
     :root_partition,
     :onboard_partition,
     :touch_device,
+    :init_path,
     :kernel_modules,
     :nerves_system,
     :entries
