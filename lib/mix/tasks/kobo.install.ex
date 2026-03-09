@@ -1,8 +1,9 @@
-defmodule Mix.Tasks.Kobo.Upload do
-  @shortdoc "Deploys a Nerves firmware image to a Kobo e-reader"
+defmodule Mix.Tasks.Kobo.Install do
+  @shortdoc "Installs Nerves firmware on a stock Kobo e-reader"
 
   @moduledoc """
-  Deploys a Nerves firmware image to a Kobo e-reader over SSH.
+  Performs the initial installation of Nerves firmware on a stock Kobo e-reader
+  over SSH. This is a one-time setup — subsequent updates use `mix upload`.
 
   This task:
 
@@ -18,9 +19,9 @@ defmodule Mix.Tasks.Kobo.Upload do
 
   ## Usage
 
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.upload --host 192.168.1.42
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.upload --host kobo.local --password secret
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.upload --host kobo.local --image-name custom.img
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host 192.168.1.42
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host kobo.local --password secret
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.install --host kobo.local --image-name custom.img
 
   ## Options
 
@@ -35,7 +36,7 @@ defmodule Mix.Tasks.Kobo.Upload do
 
     * SSH access to the Kobo (e.g. via a KoboRoot.tgz hack that installs dropbear)
     * `sshpass` installed if using password authentication
-    * A firmware image built with `mix kobo.firmware`
+    * A firmware image built with `mix kobo.setup`
     * Nerves system artifacts available (for kernel modules)
   """
 
@@ -81,7 +82,7 @@ defmodule Mix.Tasks.Kobo.Upload do
     unless File.exists?(image_name) do
       Mix.raise(
         "Firmware image not found: #{image_name}\n" <>
-          "Build it first with: mix kobo.firmware --host #{host}"
+          "Build it first with: mix kobo.setup --host #{host}"
       )
     end
 
@@ -124,11 +125,12 @@ defmodule Mix.Tasks.Kobo.Upload do
     Mix.shell().info([
       "\n",
       :green,
-      "Deployment complete!",
+      "Installation complete!",
       :reset,
       "\n\n",
       "The Kobo will boot into Nerves on next restart if the power button\n",
       "is pressed within 10 seconds of boot.\n\n",
+      "Subsequent firmware updates can be deployed with: mix upload\n\n",
       "To reboot now, run:\n",
       "  ssh root@#{host} reboot\n"
     ])

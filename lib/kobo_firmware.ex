@@ -4,13 +4,16 @@ defmodule KoboFirmware do
 
   This library provides two Mix tasks that automate the full workflow:
 
-  - `mix kobo.firmware` — Connects to a stock Kobo over SSH, extracts
-    firmware blobs and binaries into the rootfs overlay, then builds the
-    Nerves firmware image.
+  - `mix kobo.setup` — One-time project setup: connects to a stock Kobo
+    over SSH, extracts proprietary firmware blobs into `rootfs_overlay`,
+    and builds the initial firmware image.
 
-  - `mix kobo.upload` — Backs up the Kobo's OS partition to the host
-    machine, uploads the firmware image and kernel modules, and installs
-    the `init-nerves` boot script.
+  - `mix kobo.install` — One-time device installation: backs up the Kobo's
+    OS partition to the host machine, uploads the firmware image and kernel
+    modules, and installs the `init-nerves` boot script.
+
+  After setup and installation, use the standard Nerves workflow:
+  `mix firmware` to build and `mix upload` to deploy.
 
   ## Prerequisites
 

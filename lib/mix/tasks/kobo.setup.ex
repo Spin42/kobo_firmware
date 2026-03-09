@@ -1,9 +1,13 @@
-defmodule Mix.Tasks.Kobo.Firmware do
-  @shortdoc "Extracts Kobo blobs and builds a Nerves firmware image"
+defmodule Mix.Tasks.Kobo.Setup do
+  @shortdoc "One-time setup: extracts Kobo blobs and builds the initial firmware image"
 
   @moduledoc """
-  Extracts firmware blobs from a Kobo e-reader over SSH and builds a
-  Nerves firmware image ready for deployment.
+  One-time project setup for Kobo Nerves development.
+
+  Connects to a stock Kobo over SSH, extracts proprietary firmware blobs
+  into the project's `rootfs_overlay`, and builds the initial Nerves
+  firmware image. After this setup and `mix kobo.install`, subsequent
+  builds use the standard `mix firmware` + `mix upload` workflow.
 
   This task:
 
@@ -11,12 +15,12 @@ defmodule Mix.Tasks.Kobo.Firmware do
   2. Extracts firmware blobs and binaries into the project's `rootfs_overlay`
   3. Builds the Nerves firmware with `mix firmware` and `mix firmware.image`
 
-  The resulting `.img` file can then be deployed with `mix kobo.upload`.
+  The resulting `.img` file can then be deployed with `mix kobo.install`.
 
   ## Usage
 
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.firmware --host 192.168.1.42
-      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.firmware --host kobo.local --password secret
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup --host 192.168.1.42
+      MIX_TARGET=nerves_system_kobo_clara_colour mix kobo.setup --host kobo.local --password secret
 
   ## Options
 
@@ -79,13 +83,15 @@ defmodule Mix.Tasks.Kobo.Firmware do
     Mix.shell().info([
       "\n",
       :green,
-      "Firmware image built: ",
+      "Setup complete! ",
       :reset,
-      image_name,
-      "\n",
-      "Deploy to Kobo with: mix kobo.upload --host #{host}",
+      "Firmware image built: #{image_name}\n\n",
+      "Next step — install on the Kobo:\n",
+      "  mix kobo.install --host #{host}",
       if(password, do: " --password <password>", else: ""),
-      "\n"
+      "\n\n",
+      "After installation, subsequent updates use the standard Nerves flow:\n",
+      "  mix firmware && mix upload\n"
     ])
   end
 
