@@ -67,9 +67,30 @@ defmodule KoboFirmware.Manifest do
       ],
       nerves_system: "nerves_system_kobo_clara_colour",
       entries: [
-        # E-ink display
+        # E-ink display daemon and its direct dependency
         %{remote: "/usr/bin/mdpd", overlay: "usr/bin/mdpd", type: :file},
         %{remote: "/usr/lib/libmdpd.so", overlay: "usr/lib/libmdpd.so", type: :file},
+        # MDP platform library and its dependencies (dlopen'd by libmdpd.so at runtime)
+        %{remote: "/usr/lib/libmdp.mt8512.so", overlay: "usr/lib/libmdp.mt8512.so", type: :file},
+        %{
+          remote: "/usr/lib/libmdp_prot.mt8512.so",
+          overlay: "usr/lib/libmdp_prot.mt8512.so",
+          type: :file
+        },
+        %{remote: "/usr/lib/libmdppq.so", overlay: "usr/lib/libmdppq.so", type: :file},
+        %{remote: "/usr/lib/libion.so", overlay: "usr/lib/libion.so", type: :file},
+        # E-ink panel libraries (dlopen'd by libmdpd.so based on panel type)
+        %{
+          remote: "/usr/lib/libeink-EC060KH5.so",
+          overlay: "usr/lib/libeink-EC060KH5.so",
+          type: :file
+        },
+        %{
+          remote: "/usr/lib/libeink-EC070KH2.so",
+          overlay: "usr/lib/libeink-EC070KH2.so",
+          type: :file
+        },
+        # NVRAM daemon and libraries
         %{remote: "/sbin/nvram_daemon", overlay: "sbin/nvram_daemon", type: :file},
         %{remote: "/lib/libnvram.so", overlay: "lib/libnvram.so", type: :file},
         %{remote: "/lib/libnvram_custom.so", overlay: "lib/libnvram_custom.so", type: :file},

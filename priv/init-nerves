@@ -15,16 +15,17 @@ PUSH_DEV=@@PUSH_DEV@@
 ONBOARD_MNT=/mnt/onboard
 NEWROOT=/mnt/newroot
 IMAGE_PATH=@@IMAGE_PATH@@
-MODULES_DIR=@@MODULES_DIR@@
 
 NERVES_ATTEMPTED=0
+LOGFILE=""
 
 log() {
     echo "kobo-init: $*"
+    [ -n "$LOGFILE" ] && echo "$(date '+%H:%M:%S') $*" >> "$LOGFILE" 2>/dev/null
 }
 
 cleanup() {
-    losetup -d /dev/loop0
+    losetup -d /dev/loop0 2>/dev/null
     umount -l "$NEWROOT" >/dev/null 2>&1 || umount "$NEWROOT" >/dev/null 2>&1 || :
     umount -l "$ONBOARD_MNT" >/dev/null 2>&1 || umount "$ONBOARD_MNT" >/dev/null 2>&1 || :
 }
@@ -55,42 +56,54 @@ try_boot() {
     [ -b "$ONBOARD_DEV" ] || return 1
     mount -t vfat -o rw,noatime,nodiratime,shortname=mixed,utf8 "$ONBOARD_DEV" "$ONBOARD_MNT" >/dev/null 2>&1 || return 1
 
+    LOGFILE="$ONBOARD_MNT/.nerves/boot.log"
+    > "$LOGFILE"
+
     log "image"
     img="$ONBOARD_MNT/$IMAGE_PATH"
-    [ -f "$img" ] || return 1
+    [ -f "$img" ] || { log "image not found: $img"; return 1; }
 
-    log "insmod"
-    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/squashfs/squashfs.ko"
-    insmod "$ONBOARD_MNT/$MODULES_DIR/kernel/fs/f2fs/f2fs.ko"
+    log "insmod squashfs"
+    insmod "$ONBOARD_MNT/@@MODULES_DIR@@/kernel/fs/squashfs/squashfs.ko" >> "$LOGFILE" 2>&1
+    log "insmod f2fs"
+    insmod "$ONBOARD_MNT/@@MODULES_DIR@@/kernel/fs/f2fs/f2fs.ko" >> "$LOGFILE" 2>&1
 
     log "losetup"
-    losetup -Pf "$img" || return 1
+    losetup -Pf "$img" || { log "losetup failed"; return 1; }
 
-    log "mount loop0p1"
-    mount -o ro /dev/loop0p1 "$NEWROOT" || return 1
+    log "loop devices:"
+    ls -la /dev/loop0* >> "$LOGFILE" 2>&1
 
-    # --- pivot root (squashfs has .oldroot baked in) ---
-    mkdir -p "$NEWROOT/proc" "$NEWROOT/sys" "$NEWROOT/dev" 2>/dev/null || :
-    cd "$NEWROOT" 2>/dev/null || return 1
+    log "mount squashfs (read-only)"
+    mount -o ro /dev/loop0p1 "$NEWROOT" || { log "mount loop0p1 failed"; return 1; }
+
+    # --- pivot into read-only squashfs root ---
+    # .oldroot is pre-created in the squashfs via rootfs_overlay
+    cd "$NEWROOT" 2>/dev/null || { log "cd NEWROOT failed"; return 1; }
     log "pivot_root"
-    pivot_root . .oldroot >/dev/null 2>&1 || return 1
-    cd / 2>/dev/null || :
+    pivot_root . .oldroot >> "$LOGFILE" 2>&1 || { log "pivot_root failed: $?"; return 1; }
 
-    log "setup /dev"
+    # Mount devtmpfs immediately — /dev/null doesn't exist until this runs
     mount -t devtmpfs devtmpfs /dev
-    mkdir -p /dev/pts /dev/shm
-    mount -t devpts devpts /dev/pts
+    mkdir -p /dev/shm
     mount -t tmpfs tmpfs /dev/shm
-    mknod /dev/null c 1 3
-    mknod /dev/console c 5 1
+
+    cd /
+
+    # Update log path for post-pivot
+    LOGFILE="/.oldroot/mnt/onboard/.nerves/boot.log"
 
     log "move mounts"
     mount --move /.oldroot/proc /proc
     mount --move /.oldroot/sys /sys
 
-    log "cleanup old root"
-    mkdir -p /mnt/onboard
+    log "move onboard"
     mount --move /.oldroot/mnt/onboard /mnt/onboard
+
+    # Update log path now onboard is at /mnt/onboard
+    LOGFILE="/mnt/onboard/.nerves/boot.log"
+
+    log "cleanup old root"
     umount -l /.oldroot 2>/dev/null || :
 
     log "exec /sbin/init"
