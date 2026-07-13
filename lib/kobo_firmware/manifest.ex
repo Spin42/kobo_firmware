@@ -4,14 +4,34 @@ defmodule KoboFirmware.Manifest do
 
   Each supported device is identified by a codename (e.g. `"spa_colour"` for
   the Kobo Clara Colour). The manifest defines which proprietary files to
-  extract from the stock OS, plus hardware details like partition layout and
-  kernel version.
+  extract from the stock OS, plus hardware details like partition layout,
+  kernel version, and subsystem-specific configuration for WiFi and e-ink.
 
   ## Built-in devices
 
   | Codename       | Model              | Kernel  |
   |----------------|--------------------|---------|
   | `spa_colour`   | Kobo Clara Colour  | 4.9.77  |
+
+  ## Subsystem configuration
+
+  Each device includes subsystem-specific configuration under the `:wifi`
+  and `:eink` keys. These are used by `kobo_wifi` and `kobo_eink` at
+  runtime so that device-specific paths and parameters are defined in one
+  place.
+
+  ## Usage from other libraries
+
+  Libraries that depend on `kobo_firmware` can retrieve the active device
+  configuration at runtime:
+
+      # In your Nerves project config:
+      config :kobo_firmware, codename: "spa_colour"
+
+      # At runtime in kobo_wifi / kobo_eink:
+      device = KoboFirmware.Manifest.device!()
+      device.wifi.module_dir   #=> "/drivers/mt8113t-ntx/mt66xx"
+      device.eink.mdpd_binary  #=> "/usr/bin/mdpd"
 
   ## Overriding via application config
 
@@ -37,6 +57,24 @@ defmodule KoboFirmware.Manifest do
           type: :file | :directory | :glob
         }
 
+  @type wifi_config :: %{
+          module_dir: String.t(),
+          firmware_dir: String.t(),
+          system_firmware_dir: String.t(),
+          wmt_loader_binary: String.t(),
+          wmt_launcher_binary: String.t(),
+          wmt_wifi_device: String.t(),
+          interface_name: String.t()
+        }
+
+  @type eink_config :: %{
+          init_bin_partition: String.t(),
+          init_bin_mount: String.t(),
+          mdpd_binary: String.t(),
+          nvram_daemon_binary: String.t(),
+          nvram_data_dir: String.t()
+        }
+
   @type device :: %{
           codename: String.t(),
           name: String.t(),
@@ -48,7 +86,9 @@ defmodule KoboFirmware.Manifest do
           init_path: String.t(),
           kernel_modules: [{String.t(), String.t()}],
           nerves_system: String.t(),
-          entries: [entry()]
+          entries: [entry()],
+          wifi: wifi_config(),
+          eink: eink_config()
         }
 
   @builtin_devices %{
@@ -66,6 +106,22 @@ defmodule KoboFirmware.Manifest do
         {"f2fs", "kernel/fs/f2fs/f2fs.ko"}
       ],
       nerves_system: "nerves_system_kobo_clara_colour",
+      wifi: %{
+        module_dir: "/drivers/mt8113t-ntx/mt66xx",
+        firmware_dir: "/lib/firmware",
+        system_firmware_dir: "/system/etc/firmware",
+        wmt_loader_binary: "/usr/bin/wmt_loader",
+        wmt_launcher_binary: "/usr/bin/wmt_launcher",
+        wmt_wifi_device: "/dev/wmtWifi",
+        interface_name: "wlan0"
+      },
+      eink: %{
+        init_bin_partition: "/dev/mmcblk0p8",
+        init_bin_mount: "/data/init_bin",
+        mdpd_binary: "/usr/bin/mdpd",
+        nvram_daemon_binary: "/sbin/nvram_daemon",
+        nvram_data_dir: "/data/nvram"
+      },
       entries: [
         # E-ink display daemon and its direct dependency
         %{remote: "/usr/bin/mdpd", overlay: "usr/bin/mdpd", type: :file},
@@ -112,6 +168,39 @@ defmodule KoboFirmware.Manifest do
   @spec codenames() :: [String.t()]
   def codenames do
     Map.keys(@builtin_devices)
+  end
+
+  @doc """
+  Returns the device configuration using the codename from application config.
+
+  Reads `:kobo_firmware, :codename` from the application environment and
+  delegates to `device!/1`. This is the primary entry point for libraries
+  like `kobo_wifi` and `kobo_eink` that depend on `kobo_firmware`.
+
+  Raises if `:codename` is not configured.
+
+  ## Example
+
+      # config/config.exs
+      config :kobo_firmware, codename: "spa_colour"
+
+      # At runtime:
+      device = KoboFirmware.Manifest.device!()
+      device.wifi.module_dir  #=> "/drivers/mt8113t-ntx/mt66xx"
+  """
+  @spec device!() :: device()
+  def device! do
+    case Application.get_env(:kobo_firmware, :codename) do
+      nil ->
+        raise ArgumentError,
+              "Missing :codename in :kobo_firmware application config.\n\n" <>
+                "Add to your config:\n\n" <>
+                "    config :kobo_firmware, codename: \"spa_colour\"\n\n" <>
+                "Known devices: #{codenames() |> Enum.map_join(", ", &inspect/1)}"
+
+      codename ->
+        device!(codename)
+    end
   end
 
   @doc """
@@ -166,7 +255,9 @@ defmodule KoboFirmware.Manifest do
     :init_path,
     :kernel_modules,
     :nerves_system,
-    :entries
+    :entries,
+    :wifi,
+    :eink
   ]
 
   defp validate_device!(device) do
