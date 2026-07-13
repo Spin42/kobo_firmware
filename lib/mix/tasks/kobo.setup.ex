@@ -12,8 +12,10 @@ defmodule Mix.Tasks.Kobo.Setup do
   This task:
 
   1. Connects to the Kobo over SSH (interactive pty session)
-  2. Extracts firmware blobs and binaries into the project's `rootfs_overlay`
-  3. Builds the Nerves firmware with `mix firmware` and `mix firmware.image`
+  2. Verifies the connected device reports the product name expected for
+     `--device` (via `/bin/kobo_config.sh`), refusing to continue on mismatch
+  3. Extracts firmware blobs and binaries into the project's `rootfs_overlay`
+  4. Builds the Nerves firmware with `mix firmware` and `mix firmware.image`
 
   The resulting `.img` file can then be deployed with `mix kobo.install`.
 
@@ -41,7 +43,7 @@ defmodule Mix.Tasks.Kobo.Setup do
 
   use Mix.Task
 
-  alias KoboFirmware.{SSH, Manifest}
+  alias KoboFirmware.{SSH, Manifest, DeviceIdentity}
 
   @impl Mix.Task
   def run(args) do
@@ -78,7 +80,14 @@ defmodule Mix.Tasks.Kobo.Setup do
       end
       |> then(fn session ->
         try do
-          # Step 2: Extract firmware blobs into rootfs_overlay
+          # Step 2: Confirm the connected device matches --device before
+          # extracting blobs — wrong-device blobs would poison the build.
+          step("Verifying device identity") do
+            product = DeviceIdentity.verify!(session, device)
+            Mix.shell().info("  Device identity confirmed: #{product}")
+          end
+
+          # Step 3: Extract firmware blobs into rootfs_overlay
           step("Extracting firmware blobs into #{overlay_dir}") do
             extract_blobs(session, overlay_dir, device)
           end
@@ -88,7 +97,7 @@ defmodule Mix.Tasks.Kobo.Setup do
       end)
     end
 
-    # Step 3: Build firmware
+    # Step 4: Build firmware
     step("Building Nerves firmware") do
       build_firmware(image_name)
     end

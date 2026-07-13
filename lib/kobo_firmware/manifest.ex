@@ -78,6 +78,7 @@ defmodule KoboFirmware.Manifest do
   @type device :: %{
           codename: String.t(),
           name: String.t(),
+          product: String.t(),
           kernel_version: String.t(),
           root_partition: String.t(),
           onboard_partition: String.t(),
@@ -95,6 +96,9 @@ defmodule KoboFirmware.Manifest do
     "spa_colour" => %{
       codename: "spa_colour",
       name: "Kobo Clara Colour",
+      # Product name reported by /bin/kobo_config.sh on the stock OS,
+      # used by the pre-flight device identity check.
+      product: "spaColour",
       kernel_version: "4.9.77",
       root_partition: "/dev/mmcblk0p10",
       onboard_partition: "/dev/mmcblk0p12",
@@ -247,6 +251,7 @@ defmodule KoboFirmware.Manifest do
   @required_keys [
     :codename,
     :name,
+    :product,
     :kernel_version,
     :root_partition,
     :onboard_partition,

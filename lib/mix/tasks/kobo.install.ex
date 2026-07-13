@@ -13,7 +13,9 @@ defmodule Mix.Tasks.Kobo.Install do
 
   Steps, in order:
 
-  1. Connect over SSH and check for an existing install sentinel
+  1. Connect over SSH, verify the connected device reports the product name
+     expected for `--device` (via `/bin/kobo_config.sh`), and check for an
+     existing install sentinel
   2. Back up the OS partition to the host (skip with `--skip-backup`); verify
      by re-reading sha256 on the device and comparing to the local hash
   3. Mount onboard storage and prepare a clean staging directory
@@ -67,7 +69,7 @@ defmodule Mix.Tasks.Kobo.Install do
 
   use Mix.Task
 
-  alias KoboFirmware.{SSH, Manifest, Checksum}
+  alias KoboFirmware.{SSH, Manifest, Checksum, DeviceIdentity}
 
   @onboard_mount "/mnt/onboard"
   @nerves_dir ".nerves"
@@ -136,6 +138,8 @@ defmodule Mix.Tasks.Kobo.Install do
 
     try do
       step("Pre-flight checks") do
+        product = DeviceIdentity.verify!(session, device)
+        Mix.shell().info("  Device identity confirmed: #{product}")
         precheck_already_installed!(session, device, reinstall?)
       end
 

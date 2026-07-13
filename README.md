@@ -30,9 +30,15 @@ automates three things:
 
 Each Kobo model is identified by a codename. Built-in devices:
 
-| Codename       | Model              | SoC     | Kernel  |
-|----------------|--------------------|---------|---------|
-| `spa_colour`   | Kobo Clara Colour  | MT8113  | 4.9.77  |
+| Codename       | Model              | Product      | SoC     | Kernel  |
+|----------------|--------------------|--------------|---------|---------|
+| `spa_colour`   | Kobo Clara Colour  | `spaColour`  | MT8113  | 4.9.77  |
+
+The *Product* column is the name the stock OS reports via
+`/bin/kobo_config.sh`. Both mix tasks verify it as a pre-flight check and
+refuse to run a device profile against hardware that reports a different
+product, so a wrong `--device` flag can't back up the wrong partition or
+replace the wrong init binary.
 
 Contributions of new device manifests are welcome.
 
