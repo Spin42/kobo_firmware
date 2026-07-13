@@ -5,3 +5,8 @@
 *.beam
 *.plt
 .elixir_ls/
+.claude/
+erl_crash.dump
+
+# Partition backups written by `mix kobo.install` when run from this directory
+/backups/

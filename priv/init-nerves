@@ -59,6 +59,10 @@ try_boot() {
     LOGFILE="$ONBOARD_MNT/.nerves/boot.log"
     > "$LOGFILE"
 
+    # Refuse to boot a half-installed image. mix kobo.install only writes
+    # nerves.ok after every artifact has been verified and /sbin/init swapped.
+    [ -f "$ONBOARD_MNT/.nerves/nerves.ok" ] || { log "install incomplete (no nerves.ok), falling back to stock"; return 1; }
+
     log "image"
     img="$ONBOARD_MNT/$IMAGE_PATH"
     [ -f "$img" ] || { log "image not found: $img"; return 1; }

@@ -19,11 +19,12 @@ automates three things:
    anything goes wrong.
 
 3. **Init replacement** — a small shell script (`init-nerves`) replaces
-   `/bin/init` on the Kobo. At boot it waits 10 seconds for a
-   touchscreen tap; if detected, it loop-mounts the Nerves image from the
-   onboard FAT32 storage, loads `squashfs.ko` and `f2fs.ko`, and
-   `pivot_root`s into Nerves. If no tap is detected, the stock
-   Kobo OS boots normally.
+   the device's stock init (`/sbin/init` on `spa_colour`; see each
+   device's `init_path` in the manifest). At boot it waits 10 seconds for
+   a touchscreen tap; if detected, it loop-mounts the Nerves image from
+   the onboard FAT32 storage, loads `squashfs.ko` and `f2fs.ko`, and
+   `pivot_root`s into Nerves. If no tap is detected, the stock Kobo OS
+   boots normally.
 
 ## Supported devices
 
@@ -84,7 +85,8 @@ This produces a `nerves-kobo.img` file ready for deployment.
 ### 2. Install (one-time)
 
 Backs up the Kobo's OS partition, uploads the firmware image and kernel
-modules, and installs `init-nerves` as `/bin/init`:
+modules, and installs `init-nerves` as the device's stock init
+(e.g. `/sbin/init` on `spa_colour`):
 
 ```sh
 MIX_TARGET=nerves_system_kobo_clara_colour \
@@ -102,6 +104,14 @@ Options:
 | `--backup-dir`    | Local directory for partition backups   | `backups`          |
 | `--skip-backup`   | Skip the partition backup step          | `false`            |
 | `--skip-modules`  | Skip uploading kernel modules           | `false`            |
+| `--skip-firmware` | Skip uploading the firmware image       | `false`            |
+| `--reinstall`     | Allow re-running over an existing install | `false`          |
+
+The install is recoverable: every artifact is staged under
+`/mnt/onboard/.nerves/staging/`, sha256-verified end-to-end, then
+atomically promoted. The init swap is the last step, so any failure
+earlier in the run leaves the device booting stock. Completion is marked
+by a `nerves.ok` sentinel that the `init-nerves` script also gates on.
 
 After installation, reboot the Kobo:
 
@@ -189,10 +199,16 @@ Everything deployed to the Kobo lives on the onboard FAT32 storage
 ```
 /mnt/onboard/.nerves/
 ├── nerves-kobo.img                      # firmware image (loop-mounted at boot)
+├── init-nerves                          # rendered init script (source for /sbin/init)
+├── checksums.txt                        # sha256 of every promoted artifact
+├── nerves.ok                            # install sentinel — init-nerves refuses to boot without it
 └── modules/<kernel-version>/kernel/fs/
     ├── squashfs/squashfs.ko
     └── f2fs/f2fs.ko
 ```
+
+During an install, a `staging/` subdirectory mirrors this layout —
+artifacts land there first, are sha256-verified, then promoted.
 
 ## Recovery
 
@@ -200,8 +216,13 @@ The partition backup created by `mix kobo.install` is saved to `backups/`
 on the host machine (timestamped, e.g. `mmcblk0p10_20260309_143012.img`).
 This can be flashed back via fastboot if the device is bricked.
 
-The stock `/bin/init` is also preserved as `/bin/init.stock` on the Kobo
-during installation.
+The stock init is also preserved on the Kobo during installation,
+saved next to the original (e.g. `/sbin/init.stock` on `spa_colour`).
+To restore from a recovery shell:
+
+```sh
+mv /sbin/init.stock /sbin/init
+```
 
 ## License
 
